@@ -24,6 +24,7 @@ call is synchronous and behaves like AIAgent's existing chat_completions loop.
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import logging
 import os
@@ -396,6 +397,84 @@ class _ServerRequestRouting:
     auto_approve_apply_patch: bool = False
 
 
+def _codex_auth_account(payload: Any) -> Optional[str]:
+    """Return the account identity recorded in a Codex auth payload."""
+    tokens = payload.get("tokens") if isinstance(payload, dict) else None
+    account = tokens.get("account_id") if isinstance(tokens, dict) else None
+    return account if isinstance(account, str) else None
+
+
+def _persist_rotated_codex_auth(
+    codex_home: str, source_path: str, source_digest: str, source_account: Optional[str],
+) -> Optional[str]:
+    """Persist a Codex-rotated auth file back to its dedicated store.
+
+    The restricted runtime hands Codex a Hermes-owned temporary CODEX_HOME and
+    destroys it at teardown, so a legitimate refresh performed during the turn
+    is discarded and the dedicated store keeps a spent credential. Copy the
+    rotated file back, and only ever that: the caller's own store, the same
+    account, an unchanged source, an atomic replace at 0600.
+
+    Returns the persisted digest, or None when nothing was written.
+    """
+    temp_auth = os.path.join(codex_home, "auth.json")
+    try:
+        with open(temp_auth, "rb") as rotated_file:
+            rotated = rotated_file.read()
+    except OSError:
+        return None
+    digest = hashlib.sha256(rotated).hexdigest()
+    if digest == source_digest:
+        return None  # Codex did not rotate anything this session.
+    try:
+        payload = json.loads(rotated)
+    except ValueError:
+        logger.warning("rotated Codex credential is not valid JSON; not persisted")
+        return None
+    tokens = payload.get("tokens") if isinstance(payload, dict) else None
+    if not isinstance(tokens, dict) or not tokens.get("refresh_token") or not tokens.get("access_token"):
+        logger.warning("rotated Codex credential is incomplete; not persisted")
+        return None
+    if _codex_auth_account(payload) != source_account:
+        logger.warning(
+            "rotated Codex credential identity differs from the dedicated store; not persisted"
+        )
+        return None
+
+    directory = os.path.dirname(source_path)
+    lock_fd = os.open(os.path.join(directory, ".auth.persist.lock"), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        # Symlink/regular-file check under the lock: the store must still be the
+        # same kind of file the copy-in accepted.
+        if os.path.islink(source_path) or not stat.S_ISREG(os.lstat(source_path).st_mode):
+            logger.warning("dedicated Codex store is not a regular file; rotation not persisted")
+            return None
+        with open(source_path, "rb") as current_file:
+            current = current_file.read()
+        if hashlib.sha256(current).hexdigest() != source_digest:
+            # A newer login or another session already moved the store. Writing
+            # here would resurrect the lineage this session started from.
+            logger.info("dedicated Codex store changed during this session; rotation not persisted")
+            return None
+        handle, staged = tempfile.mkstemp(prefix=".auth.", dir=directory)
+        try:
+            with os.fdopen(handle, "wb") as staged_file:
+                staged_file.write(rotated)
+            os.chmod(staged, 0o600)
+            os.replace(staged, source_path)
+        except Exception:
+            try:
+                os.unlink(staged)
+            except OSError:
+                pass
+            raise
+    finally:
+        os.close(lock_fd)
+    logger.info("persisted rotated restricted Codex credential (%s)", digest[:8])
+    return digest
+
+
 class CodexAppServerSession:
     """One Codex thread per Hermes session, lifetime owned by AIAgent.
 
@@ -432,6 +511,9 @@ class CodexAppServerSession:
         self._dynamic_call_ids: set[str] = set()
         self._owns_codex_home = restrict_native_tools
         self._codex_home = codex_home
+        self._auth_source_path: Optional[str] = None
+        self._auth_source_digest: Optional[str] = None
+        self._auth_source_account: Optional[str] = None
         self._private_home = 0
         self._home_mode: Optional[int] = None
         self._config_mode: Optional[int] = None
@@ -453,6 +535,17 @@ class CodexAppServerSession:
                         raise ValueError("Codex auth isolation could not be established")
                     shutil.copyfile(auth_source, auth_target)
                     os.chmod(auth_target, 0o600)
+                    # Remember exactly what was copied in, so teardown can tell
+                    # a Codex-rotated credential from an untouched one and can
+                    # refuse to overwrite a store that moved meanwhile.
+                    with open(auth_target, "rb") as copied_file:
+                        copied = copied_file.read()
+                    self._auth_source_path = auth_source
+                    self._auth_source_digest = hashlib.sha256(copied).hexdigest()
+                    try:
+                        self._auth_source_account = _codex_auth_account(json.loads(copied))
+                    except ValueError:
+                        self._auth_source_account = None
                 # A private home with no configured MCP servers, paired with
                 # empty protocol environments, prevents inherited Apps,
                 # connectors, shell, filesystem, browser, and CLI surfaces.
@@ -662,6 +755,19 @@ class CodexAppServerSession:
         self._realized_capability_sha256 = None
         self._restricted_proof = None
         if self._owns_codex_home and self._codex_home:
+            if self._auth_source_path and self._auth_source_digest:
+                try:
+                    persisted = _persist_rotated_codex_auth(
+                        self._codex_home,
+                        self._auth_source_path,
+                        self._auth_source_digest,
+                        self._auth_source_account,
+                    )
+                except Exception:  # pragma: no cover - teardown must not raise
+                    logger.exception("restricted Codex credential persistence failed")
+                else:
+                    if persisted:
+                        self._auth_source_digest = persisted
             shutil.rmtree(self._codex_home, ignore_errors=True)
 
     def __enter__(self) -> "CodexAppServerSession":
