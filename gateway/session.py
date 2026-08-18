@@ -84,6 +84,13 @@ def _hash_chat_id(value: str) -> str:
     return _hash_id(value)
 
 
+def _hash_teams_session_component(label: str, value: str) -> str:
+    """Hash one authenticated Teams identifier without retaining raw PII."""
+    return hashlib.sha256(
+        f"hermes:teams-session:v1:{label}\\0{value}".encode("utf-8")
+    ).hexdigest()
+
+
 from .config import (
     Platform,
     GatewayConfig,
@@ -1127,6 +1134,26 @@ def build_session_key(
     """
     ns = _session_key_namespace(profile)
     platform = source.platform.value
+    if source.platform.value == "teams":
+        tenant_id = source.scope_id
+        aad_object_id = source.user_id
+        conversation_id = source.chat_id
+        components = {
+            "tenant": tenant_id,
+            "aad_object": aad_object_id,
+            "conversation": conversation_id,
+        }
+        if any(not isinstance(value, str) or not value.strip() for value in components.values()):
+            raise ValueError(
+                "Teams sessions require authenticated tenant, aad_object_id, and conversation"
+            )
+        return ":".join([
+            ns,
+            platform,
+            "tenant_" + _hash_teams_session_component("tenant", tenant_id),
+            "user_" + _hash_teams_session_component("aad_object", aad_object_id),
+            "conversation_" + _hash_teams_session_component("conversation", conversation_id),
+        ])
     slack_scope_id = (
         str(source.scope_id)
         if source.platform == Platform.SLACK and source.scope_id

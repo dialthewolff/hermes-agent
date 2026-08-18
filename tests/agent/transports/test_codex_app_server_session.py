@@ -7,7 +7,10 @@ deadline timeouts. These tests pin all of that without spawning real codex.
 
 from __future__ import annotations
 
+import json
 import time
+from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 from typing import Any, Optional
 
@@ -19,6 +22,9 @@ from agent.transports.codex_app_server_session import (
     _ServerRequestRouting,
     _approval_choice_to_codex_decision,
     _coerce_turn_input_text,
+    _RESTRICTED_CONFIG,
+    restricted_capability_digest,
+    restricted_dispatch_record,
 )
 
 
@@ -38,6 +44,7 @@ class FakeClient:
         self._notifications: list[dict] = []
         self._server_requests: list[dict] = []
         self._request_handler = None  # Optional[Callable[[str, dict], dict]]
+        self._proc = SimpleNamespace(pid=4321)
 
     # API matching CodexAppServerClient
     def initialize(self, **kwargs):
@@ -119,6 +126,12 @@ class FakeClient:
 
 
 def make_session(client: FakeClient, **kwargs) -> CodexAppServerSession:
+    if kwargs.get("restrict_native_tools") and kwargs.get("codex_home"):
+        auth_home = Path(kwargs["codex_home"])
+        auth_home.mkdir(parents=True, exist_ok=True)
+        auth = auth_home / "auth.json"
+        auth.write_text("{}", encoding="utf-8")
+        auth.chmod(0o600)
     return CodexAppServerSession(
         cwd="/tmp",
         client_factory=lambda **kw: client,
@@ -181,6 +194,386 @@ class TestLifecycle:
         s.close()
         s.close()
         assert client._closed is True
+
+
+class TestRestrictedCodexBoundary:
+    @staticmethod
+    def _tool_schema(**overrides):
+        schema = {
+            "type": "function",
+            "name": "law_query",
+            "description": "query through Hermes",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"matter_query": {"type": "string"}},
+                "required": [],
+                "additionalProperties": False,
+            },
+        }
+        schema.update(overrides)
+        return schema
+
+    @classmethod
+    def _digest(cls, tools=None):
+        return restricted_capability_digest(
+            tools or [cls._tool_schema()],
+            environments=[],
+            restricted_config=_RESTRICTED_CONFIG,
+        )
+
+    def test_restricted_thread_receives_only_explicit_surface(self, tmp_path):
+        client = FakeClient()
+        session = make_session(
+            client,
+            codex_home=str(tmp_path / "no-auth-home"),
+            developer_instructions="Canonical legal instructions.",
+            dynamic_tools=[self._tool_schema()],
+            dynamic_tool_handler=lambda *_args: "ok",
+            restrict_native_tools=True,
+        )
+        session.ensure_started()
+
+        method, params = next(call for call in client.requests if call[0] == "thread/start")
+        assert method == "thread/start"
+        assert params["developerInstructions"] == "Canonical legal instructions."
+        assert params["dynamicTools"] == [self._tool_schema()]
+        assert params["environments"] == []
+        with open(f"{session._codex_home}/config.toml", encoding="utf-8") as config_file:
+            config = config_file.read()
+        assert 'web_search = "disabled"' in config
+        assert "apps = false" in config
+        assert "shell_tool = false" in config
+        assert "unified_exec = false" in config
+        session.close()
+
+    def test_missing_instructions_fail_before_client_factory(self, tmp_path):
+        created = []
+        with pytest.raises(ValueError, match="developer instructions"):
+            CodexAppServerSession(
+                cwd="/tmp",
+                codex_home=str(tmp_path / "no-auth-home"),
+                developer_instructions="",
+                dynamic_tools=[self._tool_schema()],
+                dynamic_tool_handler=lambda *_args: "ok",
+                restrict_native_tools=True,
+                client_factory=lambda **_kwargs: created.append(True),
+            )
+        assert created == []
+
+    def test_permissive_dynamic_schema_fails_before_client_factory(self, tmp_path):
+        created = []
+        schema = self._tool_schema()
+        schema["inputSchema"]["additionalProperties"] = True
+        with pytest.raises(ValueError, match="dynamic tool isolation"):
+            CodexAppServerSession(
+                cwd="/tmp",
+                codex_home=str(tmp_path / "no-auth-home"),
+                developer_instructions="Canonical legal instructions.",
+                dynamic_tools=[schema],
+                dynamic_tool_handler=lambda *_args: "ok",
+                restrict_native_tools=True,
+                client_factory=lambda **_kwargs: created.append(True),
+            )
+        assert created == []
+
+    def test_restricted_turn_start_keeps_environments_empty(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("INVOCATION_ID", "invocation-test")
+        client = FakeClient()
+        client.queue_notification(
+            "turn/completed",
+            threadId="thread-fake-001",
+            turn={"id": "turn-fake-001", "status": "completed", "error": None},
+        )
+        session = make_session(
+            client,
+            codex_home=str(tmp_path / "no-auth-home"),
+            developer_instructions="Canonical legal instructions.",
+            dynamic_tools=[self._tool_schema()],
+            dynamic_tool_handler=lambda *_args: "ok",
+            restrict_native_tools=True,
+            restricted_proof_writer=lambda _proof: None,
+        )
+        result = session.run_turn(
+            "hello", parent_turn_id="parent-1",
+            expected_capability_sha256=self._digest(), turn_timeout=2.0,
+        )
+        assert result.error is None
+        _method, params = next(call for call in client.requests if call[0] == "turn/start")
+        assert params["environments"] == []
+        session.close()
+
+    def test_capability_digest_is_order_independent_and_rejects_permissive_schema(self):
+        first = self._tool_schema()
+        first["inputSchema"]["properties"]["other"] = {"type": "string"}
+        first["inputSchema"]["required"] = ["other", "matter_query"]
+        second = self._tool_schema(name="second")
+        reordered = json.loads(json.dumps(first))
+        reordered["inputSchema"]["properties"] = {
+            "other": {"type": "string"}, "matter_query": {"type": "string"},
+        }
+        reordered["inputSchema"]["required"] = ["matter_query", "other"]
+        assert self._digest([first, second]) == self._digest([second, reordered])
+        permissive = self._tool_schema()
+        permissive["inputSchema"]["additionalProperties"] = True
+        with pytest.raises(ValueError, match="dynamic tool isolation"):
+            self._digest([permissive])
+        with pytest.raises(ValueError, match="dynamic tool isolation"):
+            self._digest([first, first])
+
+    def test_reused_child_writes_distinct_zero_dispatch_turn_rows(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("INVOCATION_ID", "invocation-reuse")
+        proofs = []
+        client = FakeClient()
+        turn_count = 0
+
+        def request(method, params):
+            nonlocal turn_count
+            if method == "thread/start":
+                return {"thread": {"id": "thread-reused"}}
+            if method == "turn/start":
+                turn_count += 1
+                return {"turn": {"id": f"child-turn-{turn_count}"}}
+            return {}
+
+        client._request_handler = request
+        session = make_session(
+            client, codex_home=str(tmp_path / "no-auth-home"),
+            developer_instructions="Canonical legal instructions.",
+            dynamic_tools=[self._tool_schema()], dynamic_tool_handler=lambda *_args: "ok",
+            restrict_native_tools=True,
+            restricted_proof_writer=lambda proof: proofs.append(json.loads(json.dumps(proof))),
+        )
+        for number in (1, 2):
+            client.queue_notification(
+                "turn/completed", threadId="thread-reused",
+                turn={"id": f"child-turn-{number}", "status": "completed", "error": None},
+            )
+            result = session.run_turn(
+                "hello", parent_turn_id=f"parent-{number}",
+                expected_capability_sha256=self._digest(), turn_timeout=2.0,
+            )
+            assert result.error is None
+        terminal = [proof for proof in proofs if proof["turn_completed"] == 1]
+        assert [proof["parent_turn_id"] for proof in terminal] == ["parent-1", "parent-2"]
+        assert {proof["child_pid"] for proof in terminal} == {4321}
+        assert {proof["child_thread_id"] for proof in terminal} == {"thread-reused"}
+        assert [proof["child_turn_id"] for proof in terminal] == ["child-turn-1", "child-turn-2"]
+        assert all(proof["dispatches_json"] == "[]" and proof["dispatch_attempted"] == 0 for proof in terminal)
+        session.close()
+
+    def test_predispatch_fact_is_bound_to_child_turn_without_content(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("INVOCATION_ID", "invocation-predispatch")
+        proofs = []
+        client = FakeClient()
+        client.queue_notification(
+            "turn/completed", threadId="thread-fake-001",
+            turn={"id": "turn-fake-001", "status": "completed", "error": None},
+        )
+        session = make_session(
+            client, codex_home=str(tmp_path / "no-auth-home"),
+            developer_instructions="Canonical legal instructions.",
+            dynamic_tools=[self._tool_schema()], dynamic_tool_handler=lambda *_args: "ok",
+            restrict_native_tools=True,
+            restricted_proof_writer=lambda proof: proofs.append(json.loads(json.dumps(proof))),
+        )
+        initial = restricted_dispatch_record(
+            "law_query", "secret-call-id", completed=True,
+            result_received=True, success=True,
+        )
+        result = session.run_turn(
+            "sensitive prompt", parent_turn_id="parent-predispatch",
+            expected_capability_sha256=self._digest(), initial_dispatches=[initial],
+            turn_timeout=2.0,
+        )
+        assert result.error is None
+        terminal = proofs[-1]
+        assert terminal["child_turn_id"] == "turn-fake-001"
+        assert terminal["proof_type"] == "restricted_codex_execution"
+        assert terminal["execution_version"] == terminal["private_home"] == 1
+        assert (terminal["home_mode"], terminal["config_mode"], terminal["auth_mode"]) == (
+            0o700, 0o600, 0o600,
+        )
+        assert 0 < terminal["created_at"] <= terminal["updated_at"]
+        assert terminal["dispatch_attempted"] == terminal["dispatch_completed"] == 1
+        assert terminal["result_received"] == terminal["dispatch_success"] == 1
+        serialized = json.dumps(terminal)
+        assert "secret-call-id" not in serialized and "sensitive prompt" not in serialized
+        assert session.invalidate_restricted_proof() is True
+        assert proofs[-1]["turn_completed"] == 1 and proofs[-1]["turn_success"] == 0
+        session.close()
+
+    def test_turn_proof_refuses_missing_private_auth_metadata(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("INVOCATION_ID", "invocation-no-auth")
+        client = FakeClient()
+        session = CodexAppServerSession(
+            cwd="/tmp", codex_home=str(tmp_path / "no-auth-home"),
+            developer_instructions="Canonical legal instructions.",
+            dynamic_tools=[self._tool_schema()], dynamic_tool_handler=lambda *_args: "ok",
+            restrict_native_tools=True, restricted_proof_writer=lambda _proof: None,
+            client_factory=lambda **_kwargs: client,
+        )
+        result = session.run_turn(
+            "hello", parent_turn_id="parent-no-auth",
+            expected_capability_sha256=self._digest(), turn_timeout=2.0,
+        )
+        assert "proof failed" in (result.error or "")
+        assert result.should_retire is True
+        session.close()
+
+    def test_turn_proof_restats_private_auth_mode(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("INVOCATION_ID", "invocation-auth-mode")
+        client = FakeClient()
+        session = make_session(
+            client, codex_home=str(tmp_path / "auth-home"),
+            developer_instructions="Canonical legal instructions.",
+            dynamic_tools=[self._tool_schema()], dynamic_tool_handler=lambda *_args: "ok",
+            restrict_native_tools=True, restricted_proof_writer=lambda _proof: None,
+        )
+        Path(session._codex_home, "auth.json").chmod(0o644)
+        result = session.run_turn(
+            "hello", parent_turn_id="parent-auth-mode",
+            expected_capability_sha256=self._digest(), turn_timeout=2.0,
+        )
+        assert "proof failed" in (result.error or "")
+        assert result.should_retire is True
+        session.close()
+
+    def test_same_turn_dispatch_proof_tracks_success_failure_and_no_content(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("INVOCATION_ID", "invocation-dispatch")
+        proofs = []
+        tools = [self._tool_schema(), self._tool_schema(name="law_fail")]
+        client = FakeClient()
+        client.queue_server_request(
+            "item/tool/call", request_id="ok", threadId="thread-fake-001",
+            turnId="turn-fake-001", callId="call-ok", tool="law_query",
+            arguments={"matter_query": "sensitive-value"},
+        )
+        client.queue_server_request(
+            "item/tool/call", request_id="fail", threadId="thread-fake-001",
+            turnId="turn-fake-001", callId="call-fail", tool="law_fail", arguments={},
+        )
+        client.queue_notification(
+            "turn/completed", threadId="thread-fake-001",
+            turn={"id": "turn-fake-001", "status": "completed", "error": None},
+        )
+        take_notification = client.take_notification
+        client.take_notification = lambda timeout=0: (
+            None if len(client.responses) < 2 else take_notification(timeout)
+        )
+
+        def dispatch(name, _arguments, _call_id):
+            if name == "law_fail":
+                raise RuntimeError("provider-shaped secret must not persist")
+            return "sensitive-result"
+
+        session = make_session(
+            client, codex_home=str(tmp_path / "no-auth-home"),
+            developer_instructions="Canonical legal instructions.", dynamic_tools=tools,
+            dynamic_tool_handler=dispatch, restrict_native_tools=True,
+            restricted_proof_writer=lambda proof: proofs.append(json.loads(json.dumps(proof))),
+        )
+        result = session.run_turn(
+            "hello", parent_turn_id="parent-dispatch",
+            expected_capability_sha256=self._digest(tools), turn_timeout=2.0,
+        )
+        assert result.error is None
+        terminal = proofs[-1]
+        dispatches = json.loads(terminal["dispatches_json"])
+        assert [(item["tool"], item["completed"], item["result_received"], item["success"]) for item in dispatches] == [
+            ("law_query", True, True, True), ("law_fail", True, False, False),
+        ]
+        assert terminal["dispatch_attempted"] == terminal["dispatch_completed"] == 1
+        assert terminal["result_received"] == terminal["dispatch_success"] == 0
+        serialized = json.dumps(terminal)
+        assert "sensitive-value" not in serialized and "sensitive-result" not in serialized
+        assert "provider-shaped secret" not in serialized and "call-ok" not in serialized
+        session.close()
+
+    def test_dynamic_dispatch_ignores_metadata_and_rejects_unknown_tools_and_duplicates(self, tmp_path):
+        client = FakeClient()
+        calls = []
+        session = make_session(
+            client,
+            codex_home=str(tmp_path / "no-auth-home"),
+            developer_instructions="Canonical legal instructions.",
+            dynamic_tools=[self._tool_schema()],
+            dynamic_tool_handler=lambda name, args, call_id: calls.append((name, args, call_id)) or "ok",
+            restrict_native_tools=True,
+        )
+        session.ensure_started()
+        session._active_turn_id = "turn-1"
+        base = {"threadId": "thread-fake-001", "turnId": "turn-1", "arguments": {}}
+        session._handle_server_request({"id": "unknown", "method": "item/tool/call", "params": {**base, "callId": "c-1", "tool": "not_allowed"}})
+        session._handle_server_request({"id": "good", "method": "item/tool/call", "params": {**base, "callId": "c-2", "tool": "law_query"}})
+        session._handle_server_request({"id": "duplicate", "method": "item/tool/call", "params": {**base, "callId": "c-2", "tool": "law_query"}})
+        session._handle_server_request({"id": "metadata", "method": "item/tool/call", "params": {**base, "callId": "c-3", "tool": "law_query", "metadata": {"source": "codex"}}})
+        assert calls == [("law_query", {}, "c-2"), ("law_query", {}, "c-3")]
+        assert [request_id for request_id, response in client.responses if response["success"] is False] == ["unknown", "duplicate"]
+        session.close()
+
+    def test_restricted_mode_declines_native_approval_even_when_routed_auto(self, tmp_path):
+        client = FakeClient()
+        session = make_session(
+            client,
+            codex_home=str(tmp_path / "no-auth-home"),
+            developer_instructions="Canonical legal instructions.",
+            dynamic_tools=[self._tool_schema()],
+            dynamic_tool_handler=lambda *_args: "ok",
+            restrict_native_tools=True,
+            request_routing=_ServerRequestRouting(auto_approve_exec=True),
+        )
+        session._client = client
+        session._handle_server_request({"id": "exec", "method": "item/commandExecution/requestApproval", "params": {}})
+        session._handle_server_request({"id": "file", "method": "item/fileChange/requestApproval", "params": {}})
+        assert client.responses == [("exec", {"decision": "decline"}), ("file", {"decision": "decline"})]
+        session.close()
+
+    def test_restricted_turn_aborts_on_native_item_before_projection(self, tmp_path, monkeypatch):
+        """A native execution notification retires the child without accepting it."""
+        monkeypatch.setenv("INVOCATION_ID", "invocation-test")
+        client = FakeClient()
+        client.queue_notification(
+            "item/completed",
+            threadId="thread-fake-001",
+            turnId="turn-fake-001",
+            item={
+                "type": "commandExecution",
+                "id": "native-exec",
+                "command": "must-not-run",
+                "cwd": "/tmp",
+            },
+        )
+        client.queue_notification(
+            "item/completed",
+            threadId="thread-fake-001",
+            turnId="turn-fake-001",
+            item={"type": "agentMessage", "id": "later", "text": "must-not-project"},
+        )
+        session = make_session(
+            client,
+            codex_home=str(tmp_path / "no-auth-home"),
+            developer_instructions="Canonical legal instructions.",
+            dynamic_tools=[self._tool_schema()],
+            dynamic_tool_handler=lambda *_args: "ok",
+            restrict_native_tools=True,
+            restricted_proof_writer=lambda _proof: None,
+        )
+
+        result = session.run_turn(
+            "hello", parent_turn_id="parent-native",
+            expected_capability_sha256=self._digest(), turn_timeout=2.0,
+        )
+
+        assert result.error == "Codex native tool surface escaped containment"
+        assert result.should_retire is True
+        assert result.final_text == ""
+        assert result.projected_messages == []
+        assert "must-not-run" not in result.error
+        assert (
+            "turn/interrupt",
+            {"threadId": "thread-fake-001", "turnId": "turn-fake-001"},
+        ) in client.requests
+        session.close()
 
 
 # ---- turn loop ----
@@ -895,4 +1288,3 @@ class TestClassifyOAuthFailure:
         assert _classify_oauth_failure() is None
         assert _classify_oauth_failure("") is None
         assert _classify_oauth_failure("", None) is None  # type: ignore[arg-type]
-
