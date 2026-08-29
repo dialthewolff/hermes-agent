@@ -1,6 +1,7 @@
 """Tests for gateway session management."""
 import json
 import pytest
+import threading
 from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -55,6 +56,77 @@ class TestSessionSourceRoundtrip:
         assert restored.platform == Platform.LOCAL
         assert restored.chat_id == "cli"
         assert restored.chat_type == "dm"  # default value preserved
+
+
+class TestTeamsSessionIsolation:
+    def test_authenticated_teams_key_is_domain_separated_and_non_reversible(self):
+        source = SessionSource(
+            platform=Platform("teams"),
+            chat_id="19:conversation@thread.v2",
+            chat_type="dm",
+            user_id="aad-object-1",
+            scope_id="tenant-1",
+        )
+        key = build_session_key(source)
+        assert key.startswith("agent:main:teams:tenant_")
+        assert "tenant-1" not in key
+        assert "aad-object-1" not in key
+        assert "19:conversation@thread.v2" not in key
+        assert key != build_session_key(replace(source, user_id="aad-object-2"))
+        assert key != build_session_key(replace(source, chat_id="19:other@thread.v2"))
+        assert key != build_session_key(replace(source, scope_id="tenant-2"))
+
+    @pytest.mark.parametrize(
+        "source",
+        [
+            SessionSource(platform=Platform("teams"), chat_id="chat", user_id="aad"),
+            SessionSource(platform=Platform("teams"), chat_id="chat", scope_id="tenant"),
+            SessionSource(platform=Platform("teams"), chat_id="", user_id="aad", scope_id="tenant"),
+        ],
+    )
+    def test_teams_key_rejects_missing_authenticated_identity(self, source):
+        with pytest.raises(ValueError, match="authenticated tenant"):
+            build_session_key(source)
+
+    def test_same_teams_key_reuses_existing_sessionstore_singleflight(self, tmp_path, monkeypatch):
+        import hermes_state
+
+        monkeypatch.setattr(hermes_state, "DEFAULT_DB_PATH", tmp_path / "state.db")
+        store = SessionStore(sessions_dir=tmp_path, config=GatewayConfig())
+        source = SessionSource(
+            platform=Platform("teams"),
+            chat_id="19:conversation@thread.v2",
+            user_id="aad-object-1",
+            scope_id="tenant-1",
+        )
+        entered = threading.Event()
+        release = threading.Event()
+        original = store._get_or_create_session_impl
+        calls = []
+
+        # **kwargs forwards upstream-added keywords (e.g. touch_activity) so this
+        # double does not need editing every time the impl signature grows.
+        def delayed_create(incoming, *, force_new=False, **kwargs):
+            calls.append(incoming)
+            entered.set()
+            assert release.wait(timeout=2)
+            return original(incoming, force_new=force_new, **kwargs)
+
+        monkeypatch.setattr(store, "_get_or_create_session_impl", delayed_create)
+        results = []
+        owner = threading.Thread(target=lambda: results.append(store.get_or_create_session(source)))
+        waiter = threading.Thread(target=lambda: results.append(store.get_or_create_session(source)))
+        owner.start()
+        assert entered.wait(timeout=2)
+        waiter.start()
+        release.set()
+        owner.join(timeout=2)
+        waiter.join(timeout=2)
+        assert len(calls) == 1
+        assert len(results) == 2
+        assert results[0].session_id == results[1].session_id
+        if store._db:
+            store._db.close()
 
 
 class TestSessionSourceDescription:
@@ -1642,5 +1714,3 @@ class TestGatewayRoutingTable:
         recovered = restarted.get_or_create_session(self._source())
         assert recovered.session_id == entry.session_id
         restarted._db.close()
-
-

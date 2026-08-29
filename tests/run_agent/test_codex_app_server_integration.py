@@ -345,6 +345,45 @@ class TestRunConversationCodexPath:
             agent.run_conversation("hi")
         assert not client_mock.chat.completions.create.called
 
+    def test_tool_unavailable_falls_back_for_one_turn_and_restores_runtime(self):
+        agent = _make_codex_agent(model="gpt-5.6-terra", max_iterations=3)
+        agent.client = MagicMock()
+        agent.client.responses.create.return_value = SimpleNamespace(
+            output=[
+                SimpleNamespace(
+                    type="message",
+                    content=[SimpleNamespace(type="output_text", text="found")],
+                )
+            ],
+            usage=SimpleNamespace(
+                input_tokens=5, output_tokens=1, total_tokens=6
+            ),
+            status="completed",
+            model="gpt-5.6-terra",
+        )
+
+        def request_fallback(**kwargs):
+            return {
+                "final_response": "",
+                "messages": kwargs["messages"],
+                "api_calls": 1,
+                "completed": False,
+                "partial": True,
+                "interrupted": False,
+                "error": None,
+                "_fallback_to_default_runtime": True,
+            }
+
+        with patch.object(
+            agent, "_run_codex_app_server_turn", side_effect=request_fallback
+        ), patch.object(agent, "_spawn_background_review", return_value=None):
+            result = agent.run_conversation("look up contact Jordan Wolff")
+
+        assert result["final_response"] == "found"
+        assert result["api_calls"] == 2
+        assert agent.client.responses.create.called
+        assert agent.api_mode == "codex_app_server"
+
     def test_gateway_terminal_cwd_seeds_codex_thread_cwd(self, monkeypatch, tmp_path):
         """Gateway sessions set TERMINAL_CWD without stamping agent.session_cwd.
         Codex app-server must still start in that configured workspace instead

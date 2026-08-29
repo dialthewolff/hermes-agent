@@ -9063,6 +9063,12 @@ class AIAgent:
                             self._active_session_turn_lease_ttl_seconds = None
                     # Always clear mid-turn labels when the turn exits — including
                     # interrupted early returns that skip finalize_turn. Keep ts.
+                    restore_api_mode = getattr(
+                        self, "_restore_api_mode_after_codex_fallback", None
+                    )
+                    if restore_api_mode is not None:
+                        self.api_mode = restore_api_mode
+                        del self._restore_api_mode_after_codex_fallback
                     try:
                         self._reset_activity_labels_after_turn()
                     except Exception:

@@ -2018,13 +2018,18 @@ def run_conversation(
     # See agent/transports/codex_app_server_session.py for the adapter
     # and references/codex-app-server-runtime.md for the rationale.
     if agent.api_mode == "codex_app_server":
-        return agent._run_codex_app_server_turn(
+        codex_result = agent._run_codex_app_server_turn(
             user_message=user_message,
             original_user_message=original_user_message,
             messages=messages,
             effective_task_id=effective_task_id,
             should_review_memory=_should_review_memory,
         )
+        if not codex_result.pop("_fallback_to_default_runtime", False):
+            return codex_result
+        agent._restore_api_mode_after_codex_fallback = agent.api_mode
+        agent.api_mode = "codex_responses"
+        api_call_count = codex_result.get("api_calls", 1)
 
     while (api_call_count < agent.max_iterations and agent.iteration_budget.remaining > 0) or agent._budget_grace_call:
         _redirect_text = agent._drain_pending_redirect()

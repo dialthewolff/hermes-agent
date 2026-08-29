@@ -202,6 +202,39 @@ class TestMcpToolCallProjection:
         assert "error" in msgs[1]["content"]
 
 
+class TestDynamicToolCallProjection:
+    @pytest.mark.parametrize(
+        ("status", "success", "error", "expected"),
+        [
+            ("completed", True, None, True),
+            ("failed", False, {"message": "no"}, False),
+            ("cancelled", False, None, False),
+            ("timed_out", False, None, False),
+            ("completed", None, None, False),
+        ],
+    )
+    def test_dynamic_result_success_is_explicit(
+        self, status, success, error, expected
+    ) -> None:
+        item = {
+            "type": "dynamicToolCall", "id": "dynamic-1",
+            "tool": "list_email_obligations", "arguments": {},
+            "status": status, "success": success, "error": error,
+            "contentItems": [],
+        }
+        messages = CodexEventProjector().project(
+            {"method": "item/completed", "params": {"item": item}}
+        ).messages
+        assert messages[0]["codex_event_type"] == "dynamicToolCall"
+        assert messages[1]["codex_dynamic_tool_succeeded"] is expected
+        if expected:
+            item["error"] = {"message": "reported error"}
+            errored = CodexEventProjector().project(
+                {"method": "item/completed", "params": {"item": item}}
+            ).messages
+            assert errored[1]["codex_dynamic_tool_succeeded"] is False
+
+
 class TestUserAndOpaqueProjection:
     def test_user_message_text_fragments_only(self) -> None:
         item = {

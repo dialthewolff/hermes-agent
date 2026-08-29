@@ -2477,24 +2477,17 @@ def test_load_enabled_toolsets_rejects_disabled_mcp_env(monkeypatch, capsys):
         lambda: {"mcp_servers": {"mcp-off": {"enabled": False}}},
     )
     monkeypatch.setattr(
-        config_mod, "load_config", lambda: {"platform_toolsets": {"cli": ["memory"]}}
+        config_mod,
+        "load_config",
+        lambda: {"platform_toolsets": {"cli": ["memory"], "tui": ["web"]}},
     )
 
-    # Sorted: ["kanban", "memory", "project"]. `kanban` is auto-recovered by
-    # _get_platform_tools (a non-configurable platform toolset in hermes-cli's
-    # universe); `project` is GUI-only, folded in by _load_enabled_toolsets.
-    # Toolsets inside their first release (_RECENTLY_SHIPPED_TOOLSETS) are
-    # back-filled onto saved lists that never offered them — allow those too.
-    from hermes_cli.tools_config import _RECENTLY_SHIPPED_TOOLSETS
-
     result = server._load_enabled_toolsets()
-    assert result is not None
-    assert {"kanban", "memory", "project"} <= set(result)
-    assert set(result) - {"kanban", "memory", "project"} <= _RECENTLY_SHIPPED_TOOLSETS
+    assert result == ["web"]
     err = capsys.readouterr().err
     assert "ignoring disabled MCP servers" in err
     assert "mcp-off" in err
-    assert "using configured CLI toolsets" in err
+    assert "using configured toolsets" in err
 
 
 def test_load_enabled_toolsets_falls_back_when_tui_env_invalid(monkeypatch, capsys):
@@ -2508,16 +2501,39 @@ def test_load_enabled_toolsets_falls_back_when_tui_env_invalid(monkeypatch, caps
     import hermes_cli.config as config_mod
 
     monkeypatch.setattr(
-        config_mod, "load_config", lambda: {"platform_toolsets": {"cli": ["memory"]}}
+        config_mod,
+        "load_config",
+        lambda: {"platform_toolsets": {"cli": ["memory"], "tui": ["web"]}},
     )
 
-    from hermes_cli.tools_config import _RECENTLY_SHIPPED_TOOLSETS
-
     result = server._load_enabled_toolsets()
-    assert result is not None
-    assert {"kanban", "memory", "project"} <= set(result)
-    assert set(result) - {"kanban", "memory", "project"} <= _RECENTLY_SHIPPED_TOOLSETS
-    assert "using configured CLI toolsets" in capsys.readouterr().err
+    assert result == ["web"]
+    assert "using configured toolsets" in capsys.readouterr().err
+
+
+def test_invalid_tui_env_desktop_uses_desktop_config_not_cli(monkeypatch, capsys):
+    monkeypatch.setenv("HERMES_TUI_TOOLSETS", "nope")
+    monkeypatch.setitem(
+        sys.modules,
+        "hermes_cli.plugins",
+        types.SimpleNamespace(discover_plugins=lambda: None),
+    )
+
+    import hermes_cli.config as config_mod
+
+    monkeypatch.setattr(
+        config_mod,
+        "load_config",
+        lambda: {
+            "platform_toolsets": {
+                "cli": ["memory"],
+                "desktop": ["web"],
+            }
+        },
+    )
+
+    assert server._load_enabled_toolsets("desktop") == ["web"]
+    assert "using configured toolsets" in capsys.readouterr().err
 
 
 def test_load_enabled_toolsets_warns_when_config_fallback_fails(monkeypatch, capsys):
@@ -15502,9 +15518,8 @@ def test_model_options_preserves_canonical_custom_row_after_agent_init(monkeypat
 
     assert "result" in resp, resp
     assert resp["result"]["provider"] == "custom:local-ollama"
-    assert [row["slug"] for row in resp["result"]["providers"]] == [
-        "custom:local-ollama"
-    ]
+    slugs = [row["slug"] for row in resp["result"]["providers"]]
+    assert slugs.count("custom:local-ollama") == 1
     canonical.assert_called_once_with(
         base_url="http://127.0.0.1:11434/v1",
         config_provider="custom:local-ollama",

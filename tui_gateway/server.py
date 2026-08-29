@@ -5888,6 +5888,28 @@ def _load_enabled_toolsets(platform: str | None = None) -> list[str] | None:
     cfg = None
     fallback_notice = None
 
+    # A saved platform list, including [], is the complete authority. Resolve
+    # it before coding posture can substitute a workspace-derived selection.
+    if not explicit:
+        try:
+            from hermes_cli.config import load_config
+            from hermes_cli.tools_config import _get_platform_tools
+
+            cfg = load_config()
+        except Exception:
+            cfg = None
+        else:
+            platform_toolsets = cfg.get("platform_toolsets")
+            if (
+                isinstance(platform_toolsets, dict)
+                and isinstance(platform_toolsets.get(session_platform), list)
+            ):
+                return sorted(
+                    _get_platform_tools(
+                        cfg, session_platform, include_default_mcp_servers=True
+                    )
+                )
+
     # Coding posture (base Hermes): with no explicit pin, collapse to the
     # coding toolset (+ enabled MCP servers) when sitting in a code workspace.
     # The desktop app and `hermes --tui` both land here. See
@@ -5995,7 +6017,7 @@ def _load_enabled_toolsets(platform: str | None = None) -> list[str] | None:
             return valid
 
         fallback_notice = (
-            "[tui] no valid HERMES_TUI_TOOLSETS entries; using configured CLI toolsets"
+            "[tui] no valid HERMES_TUI_TOOLSETS entries; using configured toolsets"
         )
 
     try:
@@ -6003,25 +6025,6 @@ def _load_enabled_toolsets(platform: str | None = None) -> list[str] | None:
         from hermes_cli.tools_config import _get_platform_tools
 
         cfg = cfg if cfg is not None else load_config()
-
-        # Runtime toolset resolution must include default MCP servers so the
-        # agent can actually call them. Passing ``False`` here is the
-        # config-editing variant — used when we need to persist a toolset
-        # list without baking in implicit MCP defaults. Using the wrong
-        # variant at agent creation time makes MCP tools silently missing
-        # from the TUI. See PR #3252 for the original design split.
-        enabled = _get_platform_tools(cfg, "cli", include_default_mcp_servers=True)
-        if fallback_notice is not None:
-            print(fallback_notice, file=sys.stderr, flush=True)
-        if not enabled:
-            return None
-        # The client-surface toolsets are off _HERMES_CORE_TOOLS (every other
-        # platform would carry their schema for nothing), so the platform
-        # recovery above — which keys off hermes-cli's tool universe — can't
-        # surface them. This resolver runs ONLY in the desktop/TUI gateway, so
-        # folding them in here is the gate that exposes them on exactly the
-        # surface that can answer them.
-        return sorted(enabled | _gui_surface_toolsets(session_platform))
     except Exception:
         if fallback_notice is not None:
             print(
@@ -6030,6 +6033,39 @@ def _load_enabled_toolsets(platform: str | None = None) -> list[str] | None:
                 flush=True,
             )
         return None
+
+    # Runtime toolset resolution must include default MCP servers so the agent
+    # can actually call them. An explicit same-platform list remains exact,
+    # including after an invalid HERMES_TUI_TOOLSETS override falls back here.
+    platform_toolsets = cfg.get("platform_toolsets")
+    exact_platform_list = (
+        isinstance(platform_toolsets, dict)
+        and isinstance(platform_toolsets.get(session_platform), list)
+    )
+    try:
+        enabled = _get_platform_tools(
+            cfg, session_platform, include_default_mcp_servers=True
+        )
+    except Exception:
+        if exact_platform_list:
+            raise
+        if fallback_notice is not None:
+            print(
+                "[tui] no valid HERMES_TUI_TOOLSETS entries and configured toolsets could not be loaded; enabling all toolsets",
+                file=sys.stderr,
+                flush=True,
+            )
+        return None
+    if fallback_notice is not None:
+        print(fallback_notice, file=sys.stderr, flush=True)
+    if exact_platform_list:
+        return sorted(enabled)
+    if not enabled:
+        return None
+    # The client-surface toolsets are off _HERMES_CORE_TOOLS (every other
+    # platform would carry their schema for nothing), so the platform recovery
+    # above cannot surface them.
+    return sorted(enabled | _gui_surface_toolsets(session_platform))
 
 
 def _session_tool_progress_mode(sid: str) -> str:
