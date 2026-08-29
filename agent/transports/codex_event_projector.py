@@ -268,6 +268,7 @@ class CodexEventProjector:
         assistant_msg = {
             "role": "assistant",
             "content": None,
+            "codex_event_type": "dynamicToolCall",
             "tool_calls": [
                 {
                     "id": call_id,
@@ -292,6 +293,11 @@ class CodexEventProjector:
             "role": "tool",
             "tool_call_id": call_id,
             "content": content,
+            "codex_dynamic_tool_succeeded": (
+                item.get("status") == "completed"
+                and item.get("success") is True
+                and not item.get("error")
+            ),
         }
         return ProjectionResult(
             messages=[assistant_msg, tool_msg], is_tool_iteration=True

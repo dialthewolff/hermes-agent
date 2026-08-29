@@ -24,10 +24,18 @@ call is synchronous and behaves like AIAgent's existing chat_completions loop.
 
 from __future__ import annotations
 
+import fcntl
+import hashlib
 import logging
 import os
+import json
+import re
+import shutil
+import stat
+import tempfile
 import threading
 import time
+import tomllib
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
@@ -40,6 +48,117 @@ from agent.transports.codex_app_server import (
 from agent.transports.codex_event_projector import CodexEventProjector
 
 logger = logging.getLogger(__name__)
+
+_PROOF_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$")
+_RESTRICTED_CONFIG = {
+    "approval_policy": "never",
+    "sandbox_mode": "read-only",
+    "web_search": "disabled",
+    "sandbox_workspace_write": {"network_access": False},
+    "features": {
+        "apps": False,
+        "browser_use": False,
+        "code_mode_host": False,
+        "computer_use": False,
+        "image_generation": False,
+        "in_app_browser": False,
+        "shell_snapshot": False,
+        "shell_tool": False,
+        "unified_exec": False,
+        "view_image": False,
+    },
+}
+
+
+def restricted_capability_digest(
+    dynamic_tools: list[dict[str, Any]],
+    *,
+    environments: list[Any],
+    restricted_config: dict[str, Any],
+) -> str:
+    """Hash the exact restricted child surface with stable JSON ordering."""
+    if environments != [] or restricted_config != _RESTRICTED_CONFIG:
+        raise ValueError("Codex restricted capability configuration is malformed")
+    canonical_tools: list[dict[str, Any]] = []
+    names: set[str] = set()
+    for tool in dynamic_tools:
+        schema = tool.get("inputSchema") if isinstance(tool, dict) else None
+        name = tool.get("name") if isinstance(tool, dict) else None
+        if (
+            not isinstance(tool, dict)
+            or set(tool) != {"type", "name", "description", "inputSchema"}
+            or tool.get("type") != "function"
+            or not isinstance(name, str)
+            or not name
+            or name in names
+            or not isinstance(tool.get("description"), str)
+            or not tool["description"].strip()
+            or not isinstance(schema, dict)
+            or schema.get("type") != "object"
+            or schema.get("additionalProperties") is not False
+            or not isinstance(schema.get("properties"), dict)
+            or any(
+                not isinstance(key, str) or not key or not isinstance(value, dict)
+                for key, value in schema["properties"].items()
+            )
+            or not isinstance(schema.get("required", []), list)
+            or any(not isinstance(value, str) or not value for value in schema.get("required", []))
+            or len(set(schema.get("required", []))) != len(schema.get("required", []))
+            or not set(schema.get("required", [])).issubset(schema["properties"])
+        ):
+            raise ValueError("Codex dynamic tool isolation is malformed")
+        names.add(name)
+        canonical_schema = json.loads(
+            json.dumps(schema, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+        )
+        canonical_schema["required"] = sorted(canonical_schema.get("required", []))
+        canonical_tools.append({
+            "type": "function",
+            "name": name,
+            "description": tool["description"],
+            "inputSchema": canonical_schema,
+        })
+    if not canonical_tools:
+        raise ValueError("Codex dynamic tool isolation is malformed")
+    payload = {
+        "dynamicTools": sorted(canonical_tools, key=lambda item: item["name"]),
+        "environments": [],
+        "restricted_config": restricted_config,
+    }
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    ).hexdigest()
+
+
+def restricted_dispatch_record(
+    tool_name: str,
+    call_id: str,
+    *,
+    completed: bool,
+    result_received: bool,
+    success: bool,
+) -> dict[str, Any]:
+    """Build one bounded, content-free dispatch fact for the current turn."""
+    if (
+        not isinstance(tool_name, str)
+        or _PROOF_ID.fullmatch(tool_name) is None
+        or not isinstance(call_id, str)
+        or not call_id
+        or any(not isinstance(value, bool) for value in (completed, result_received, success))
+        or success and (not completed or not result_received)
+        or result_received and not completed
+    ):
+        raise ValueError("restricted dispatch proof is invalid")
+    return {
+        "tool": tool_name,
+        "call_id_sha256": hashlib.sha256(
+            f"hermes:restricted-dispatch:v1\0{call_id}".encode("utf-8")
+        ).hexdigest(),
+        "attempted": True,
+        "completed": completed,
+        "result_received": result_received,
+        "success": success,
+    }
 
 
 # How many tailing stderr lines from the codex subprocess to attach to a
@@ -165,6 +284,22 @@ def _notification_belongs_to_turn(
     return True
 
 
+def _is_forbidden_native_item(note: dict) -> bool:
+    """Return whether an app-server notification exposes a native surface."""
+    if not isinstance(note, dict):
+        return False
+    item = (note.get("params") or {}).get("item") or {}
+    return isinstance(item, dict) and item.get("type") in {
+        "commandExecution",
+        "fileChange",
+        "mcpToolCall",
+        "webSearch",
+        "webSearchCall",
+        "computerUse",
+        "imageGeneration",
+    }
+
+
 def _coerce_turn_input_text(user_input: Any) -> str:
     """Collapse Hermes/OpenAI rich content into app-server text input.
 
@@ -262,6 +397,84 @@ class _ServerRequestRouting:
     auto_approve_apply_patch: bool = False
 
 
+def _codex_auth_account(payload: Any) -> Optional[str]:
+    """Return the account identity recorded in a Codex auth payload."""
+    tokens = payload.get("tokens") if isinstance(payload, dict) else None
+    account = tokens.get("account_id") if isinstance(tokens, dict) else None
+    return account if isinstance(account, str) else None
+
+
+def _persist_rotated_codex_auth(
+    codex_home: str, source_path: str, source_digest: str, source_account: Optional[str],
+) -> Optional[str]:
+    """Persist a Codex-rotated auth file back to its dedicated store.
+
+    The restricted runtime hands Codex a Hermes-owned temporary CODEX_HOME and
+    destroys it at teardown, so a legitimate refresh performed during the turn
+    is discarded and the dedicated store keeps a spent credential. Copy the
+    rotated file back, and only ever that: the caller's own store, the same
+    account, an unchanged source, an atomic replace at 0600.
+
+    Returns the persisted digest, or None when nothing was written.
+    """
+    temp_auth = os.path.join(codex_home, "auth.json")
+    try:
+        with open(temp_auth, "rb") as rotated_file:
+            rotated = rotated_file.read()
+    except OSError:
+        return None
+    digest = hashlib.sha256(rotated).hexdigest()
+    if digest == source_digest:
+        return None  # Codex did not rotate anything this session.
+    try:
+        payload = json.loads(rotated)
+    except ValueError:
+        logger.warning("rotated Codex credential is not valid JSON; not persisted")
+        return None
+    tokens = payload.get("tokens") if isinstance(payload, dict) else None
+    if not isinstance(tokens, dict) or not tokens.get("refresh_token") or not tokens.get("access_token"):
+        logger.warning("rotated Codex credential is incomplete; not persisted")
+        return None
+    if _codex_auth_account(payload) != source_account:
+        logger.warning(
+            "rotated Codex credential identity differs from the dedicated store; not persisted"
+        )
+        return None
+
+    directory = os.path.dirname(source_path)
+    lock_fd = os.open(os.path.join(directory, ".auth.persist.lock"), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        # Symlink/regular-file check under the lock: the store must still be the
+        # same kind of file the copy-in accepted.
+        if os.path.islink(source_path) or not stat.S_ISREG(os.lstat(source_path).st_mode):
+            logger.warning("dedicated Codex store is not a regular file; rotation not persisted")
+            return None
+        with open(source_path, "rb") as current_file:
+            current = current_file.read()
+        if hashlib.sha256(current).hexdigest() != source_digest:
+            # A newer login or another session already moved the store. Writing
+            # here would resurrect the lineage this session started from.
+            logger.info("dedicated Codex store changed during this session; rotation not persisted")
+            return None
+        handle, staged = tempfile.mkstemp(prefix=".auth.", dir=directory)
+        try:
+            with os.fdopen(handle, "wb") as staged_file:
+                staged_file.write(rotated)
+            os.chmod(staged, 0o600)
+            os.replace(staged, source_path)
+        except Exception:
+            try:
+                os.unlink(staged)
+            except OSError:
+                pass
+            raise
+    finally:
+        os.close(lock_fd)
+    logger.info("persisted rotated restricted Codex credential (%s)", digest[:8])
+    return digest
+
+
 class CodexAppServerSession:
     """One Codex thread per Hermes session, lifetime owned by AIAgent.
 
@@ -277,6 +490,11 @@ class CodexAppServerSession:
         cwd: Optional[str] = None,
         codex_bin: str = "codex",
         codex_home: Optional[str] = None,
+        developer_instructions: Optional[str] = None,
+        dynamic_tools: Optional[list[dict[str, Any]]] = None,
+        dynamic_tool_handler: Optional[Callable[[str, dict[str, Any], str], Any]] = None,
+        restrict_native_tools: bool = False,
+        restricted_proof_writer: Optional[Callable[[dict[str, Any]], None]] = None,
         permission_profile: Optional[str] = None,
         approval_callback: Optional[Callable[..., str]] = None,
         on_event: Optional[Callable[[dict], None]] = None,
@@ -285,7 +503,81 @@ class CodexAppServerSession:
     ) -> None:
         self._cwd = cwd or os.getcwd()
         self._codex_bin = codex_bin
+        self._developer_instructions = developer_instructions
+        self._dynamic_tools = list(dynamic_tools) if dynamic_tools is not None else None
+        self._dynamic_tool_handler = dynamic_tool_handler
+        self._restrict_native_tools = restrict_native_tools
+        self._restricted_proof_writer = restricted_proof_writer
+        self._dynamic_call_ids: set[str] = set()
+        self._owns_codex_home = restrict_native_tools
         self._codex_home = codex_home
+        self._auth_source_path: Optional[str] = None
+        self._auth_source_digest: Optional[str] = None
+        self._auth_source_account: Optional[str] = None
+        self._private_home = 0
+        self._home_mode: Optional[int] = None
+        self._config_mode: Optional[int] = None
+        self._auth_mode: Optional[int] = None
+        if restrict_native_tools:
+            self._validate_restricted_boundary()
+            auth_home = (
+                codex_home
+                or os.environ.get("CODEX_HOME")
+                or os.path.expanduser("~/.codex")
+            )
+            self._codex_home = tempfile.mkdtemp(prefix="hermes-codex-")
+            try:
+                os.chmod(self._codex_home, 0o700)
+                auth_source = os.path.join(auth_home, "auth.json")
+                auth_target = os.path.join(self._codex_home, "auth.json")
+                if os.path.exists(auth_source):
+                    if os.path.islink(auth_source) or not stat.S_ISREG(os.stat(auth_source).st_mode):
+                        raise ValueError("Codex auth isolation could not be established")
+                    shutil.copyfile(auth_source, auth_target)
+                    os.chmod(auth_target, 0o600)
+                    # Remember exactly what was copied in, so teardown can tell
+                    # a Codex-rotated credential from an untouched one and can
+                    # refuse to overwrite a store that moved meanwhile.
+                    with open(auth_target, "rb") as copied_file:
+                        copied = copied_file.read()
+                    self._auth_source_path = auth_source
+                    self._auth_source_digest = hashlib.sha256(copied).hexdigest()
+                    try:
+                        self._auth_source_account = _codex_auth_account(json.loads(copied))
+                    except ValueError:
+                        self._auth_source_account = None
+                # A private home with no configured MCP servers, paired with
+                # empty protocol environments, prevents inherited Apps,
+                # connectors, shell, filesystem, browser, and CLI surfaces.
+                config_path = os.path.join(self._codex_home, "config.toml")
+                with open(config_path, "w", encoding="utf-8") as config_file:
+                    config_file.write(
+                        'approval_policy = "never"\n'
+                        'sandbox_mode = "read-only"\n'
+                        'web_search = "disabled"\n\n'
+                        "[sandbox_workspace_write]\n"
+                        "network_access = false\n\n"
+                        "[features]\n"
+                        "apps = false\n"
+                        "browser_use = false\n"
+                        "code_mode_host = false\n"
+                        "computer_use = false\n"
+                        "image_generation = false\n"
+                        "in_app_browser = false\n"
+                        "shell_snapshot = false\n"
+                        "shell_tool = false\n"
+                        "unified_exec = false\n"
+                        "view_image = false\n"
+                    )
+                os.chmod(config_path, 0o600)
+                with open(config_path, "rb") as config_file:
+                    self._restricted_config = tomllib.load(config_file)
+                if self._restricted_config != _RESTRICTED_CONFIG:
+                    raise ValueError("Codex restricted configuration could not be verified")
+                self._refresh_private_home_metadata()
+            except Exception:
+                shutil.rmtree(self._codex_home, ignore_errors=True)
+                raise
         self._permission_profile = (
             permission_profile or _HERMES_TO_CODEX_PERMISSION_PROFILE.get(
                 os.environ.get("HERMES_TERMINAL_SECURITY_MODE", "auto"),
@@ -299,6 +591,7 @@ class CodexAppServerSession:
 
         self._client: Optional[CodexAppServerClient] = None
         self._thread_id: Optional[str] = None
+        self._realized_capability_sha256: Optional[str] = None
         self._interrupt_event = threading.Event()
         self._active_turn_id: Optional[str] = None
         self._active_turn_lock = threading.Lock()
@@ -308,7 +601,61 @@ class CodexAppServerSession:
         # approval params don't carry the changeset, so we cache here
         # to surface a real summary in the approval prompt (quirk #4).
         self._pending_file_changes: dict[str, str] = {}
+        self._restricted_proof: Optional[dict[str, Any]] = None
         self._closed = False
+
+    def _refresh_private_home_metadata(self) -> None:
+        """Re-stat the private child home; proof fields come from these facts."""
+        try:
+            home_stat = os.lstat(self._codex_home or "")
+            config_stat = os.lstat(os.path.join(self._codex_home or "", "config.toml"))
+            auth_stat = os.lstat(os.path.join(self._codex_home or "", "auth.json"))
+        except OSError:
+            self._private_home = 0
+            self._home_mode = self._config_mode = self._auth_mode = None
+            return
+        self._home_mode = stat.S_IMODE(home_stat.st_mode)
+        self._config_mode = stat.S_IMODE(config_stat.st_mode)
+        self._auth_mode = stat.S_IMODE(auth_stat.st_mode)
+        self._private_home = int(
+            stat.S_ISDIR(home_stat.st_mode)
+            and not stat.S_ISLNK(home_stat.st_mode)
+            and self._home_mode == 0o700
+            and stat.S_ISREG(config_stat.st_mode)
+            and not stat.S_ISLNK(config_stat.st_mode)
+            and self._config_mode == 0o600
+            and stat.S_ISREG(auth_stat.st_mode)
+            and not stat.S_ISLNK(auth_stat.st_mode)
+            and self._auth_mode == 0o600
+        )
+
+    def _validate_restricted_boundary(self) -> None:
+        """Reject incomplete dynamic-tool isolation before spawning Codex."""
+        if not isinstance(self._developer_instructions, str) or not self._developer_instructions.strip():
+            raise ValueError("Codex developer instructions are required in restricted mode")
+        if not isinstance(self._dynamic_tools, list) or not self._dynamic_tools:
+            raise ValueError("Codex dynamic tools are required in restricted mode")
+        if not callable(self._dynamic_tool_handler):
+            raise ValueError("Codex dynamic tool handler is required in restricted mode")
+        names: set[str] = set()
+        for tool in self._dynamic_tools:
+            schema = tool.get("inputSchema") if isinstance(tool, dict) else None
+            name = tool.get("name") if isinstance(tool, dict) else None
+            if (
+                not isinstance(tool, dict)
+                or tool.get("type") != "function"
+                or not isinstance(name, str)
+                or not name
+                or name in names
+                or not isinstance(schema, dict)
+                or schema.get("type") != "object"
+                or schema.get("additionalProperties") is not False
+                or not isinstance(schema.get("properties"), dict)
+                or not isinstance(schema.get("required", []), list)
+                or not set(schema.get("required", [])).issubset(schema["properties"])
+            ):
+                raise ValueError("Codex dynamic tool isolation is malformed")
+            names.add(name)
 
     # ---------- lifecycle ----------
 
@@ -316,6 +663,8 @@ class CodexAppServerSession:
         """Spawn the subprocess, do the initialize handshake, and start a
         thread. Returns the codex thread id. Idempotent — repeated calls
         return the same thread id."""
+        if self._restrict_native_tools:
+            self._validate_restricted_boundary()
         if self._thread_id is not None:
             return self._thread_id
         if self._client is None:
@@ -326,6 +675,7 @@ class CodexAppServerSession:
             client_name="hermes",
             client_title="Hermes Agent",
             client_version=_get_hermes_version(),
+            capabilities={"experimentalApi": True} if self._dynamic_tools is not None else {},
         )
         # Permission selection is intentionally NOT sent on thread/start.
         # Two reasons (live-tested against codex 0.130.0):
@@ -343,6 +693,12 @@ class CodexAppServerSession:
         # Users who want a write-capable profile configure it in their
         # ~/.codex/config.toml the same way they would for any codex usage.
         params: dict[str, Any] = {"cwd": self._cwd}
+        if self._developer_instructions:
+            params["developerInstructions"] = self._developer_instructions
+        if self._dynamic_tools is not None:
+            params["dynamicTools"] = self._dynamic_tools
+        if self._restrict_native_tools:
+            params["environments"] = []
         result = self._client.request("thread/start", params, timeout=15)
         # Cross-fill thread.id/sessionId — different codex versions have
         # serialized this under either key. Mirrors openclaw beta.8's
@@ -364,6 +720,17 @@ class CodexAppServerSession:
                 ),
             )
         self._thread_id = thread_id
+        if self._restrict_native_tools:
+            self._realized_capability_sha256 = restricted_capability_digest(
+                params["dynamicTools"],
+                environments=params["environments"],
+                restricted_config=self._restricted_config,
+            )
+            logger.info(
+                "codex restricted thread started: dynamic_tools=%s",
+                json.dumps(sorted(tool["name"] for tool in self._dynamic_tools or ()),
+            )
+            )
         logger.info(
             "codex app-server thread started: id=%s profile=%s cwd=%s",
             self._thread_id[:8],
@@ -385,6 +752,23 @@ class CodexAppServerSession:
                 pass
             self._client = None
         self._thread_id = None
+        self._realized_capability_sha256 = None
+        self._restricted_proof = None
+        if self._owns_codex_home and self._codex_home:
+            if self._auth_source_path and self._auth_source_digest:
+                try:
+                    persisted = _persist_rotated_codex_auth(
+                        self._codex_home,
+                        self._auth_source_path,
+                        self._auth_source_digest,
+                        self._auth_source_account,
+                    )
+                except Exception:  # pragma: no cover - teardown must not raise
+                    logger.exception("restricted Codex credential persistence failed")
+                else:
+                    if persisted:
+                        self._auth_source_digest = persisted
+            shutil.rmtree(self._codex_home, ignore_errors=True)
 
     def __enter__(self) -> "CodexAppServerSession":
         return self
@@ -471,6 +855,9 @@ class CodexAppServerSession:
         self,
         user_input: Any,
         *,
+        parent_turn_id: Optional[str] = None,
+        expected_capability_sha256: Optional[str] = None,
+        initial_dispatches: Optional[list[dict[str, Any]]] = None,
         turn_timeout: float = 600.0,
         notification_poll_timeout: float = 0.25,
         post_tool_quiet_timeout: float = 90.0,
@@ -491,6 +878,42 @@ class CodexAppServerSession:
         # the caller can render — instead of bubbling raw codex exceptions
         # up to AIAgent.run_conversation.
         result = TurnResult()
+        if self._restrict_native_tools:
+            try:
+                self._validate_restricted_boundary()
+                if (
+                    not callable(self._restricted_proof_writer)
+                    or not isinstance(parent_turn_id, str)
+                    or _PROOF_ID.fullmatch(parent_turn_id) is None
+                    or not isinstance(expected_capability_sha256, str)
+                    or re.fullmatch(r"[0-9a-f]{64}", expected_capability_sha256) is None
+                ):
+                    raise ValueError("Codex restricted execution proof is unavailable")
+                initial_dispatches = list(initial_dispatches or [])
+                dispatch_keys = {
+                    "tool", "call_id_sha256", "attempted", "completed",
+                    "result_received", "success",
+                }
+                if len(initial_dispatches) > 16 or any(
+                    not isinstance(item, dict)
+                    or set(item) != dispatch_keys
+                    or not isinstance(item.get("tool"), str)
+                    or _PROOF_ID.fullmatch(item["tool"]) is None
+                    or not isinstance(item.get("call_id_sha256"), str)
+                    or re.fullmatch(r"[0-9a-f]{64}", item["call_id_sha256"]) is None
+                    or item.get("attempted") is not True
+                    or any(not isinstance(item.get(key), bool) for key in (
+                        "completed", "result_received", "success",
+                    ))
+                    or item["success"] and not (item["completed"] and item["result_received"])
+                    or item["result_received"] and not item["completed"]
+                    for item in initial_dispatches
+                ):
+                    raise ValueError("restricted dispatch proof is invalid")
+            except ValueError as exc:
+                result.error = str(exc)
+                result.should_retire = True
+                return result
         try:
             self.ensure_started()
         except (CodexAppServerError, TimeoutError) as exc:
@@ -504,6 +927,13 @@ class CodexAppServerSession:
             return result
         assert self._client is not None and self._thread_id is not None
         result.thread_id = self._thread_id
+        if (
+            self._restrict_native_tools
+            and self._realized_capability_sha256 != expected_capability_sha256
+        ):
+            result.error = "Codex restricted capability changed before this turn"
+            result.should_retire = True
+            return result
 
         # Do not clear here: a hard stop can arrive while ensure_started() is
         # spawning/initializing the subprocess. Honor it before launching a
@@ -524,6 +954,7 @@ class CodexAppServerSession:
                 {
                     "threadId": self._thread_id,
                     "input": [{"type": "text", "text": user_input_text}],
+                    **({"environments": []} if self._restrict_native_tools else {}),
                 },
                 timeout=10,
             )
@@ -557,6 +988,19 @@ class CodexAppServerSession:
             return result
 
         result.turn_id = (ts.get("turn") or {}).get("id")
+        if self._restrict_native_tools:
+            try:
+                self._start_restricted_proof(
+                    parent_turn_id=parent_turn_id or "",
+                    child_turn_id=result.turn_id,
+                    expected_capability_sha256=expected_capability_sha256 or "",
+                    initial_dispatches=initial_dispatches or [],
+                )
+            except (ValueError, RuntimeError) as exc:
+                self._issue_interrupt(result.turn_id)
+                result.error = f"Codex restricted execution proof failed: {exc}"
+                result.should_retire = True
+                return result
         with self._active_turn_lock:
             self._active_turn_id = result.turn_id
         deadline = time.monotonic() + turn_timeout
@@ -631,6 +1075,12 @@ class CodexAppServerSession:
                             pending.get("method"),
                         )
                         continue
+                    if self._restrict_native_tools and _is_forbidden_native_item(pending):
+                        self._issue_interrupt(result.turn_id)
+                        result.error = "Codex native tool surface escaped containment"
+                        result.should_retire = True
+                        turn_complete = True
+                        break
                     # Mirror the main notification-handling block below so
                     # display events surface and stay in step with projector
                     # state. Without this, item/started / item/completed
@@ -685,6 +1135,12 @@ class CodexAppServerSession:
                     "ignoring foreign codex notification: method=%s", method
                 )
                 continue
+
+            if self._restrict_native_tools and _is_forbidden_native_item(note):
+                self._issue_interrupt(result.turn_id)
+                result.error = "Codex native tool surface escaped containment"
+                result.should_retire = True
+                break
 
             if self._on_event is not None:
                 try:
@@ -786,7 +1242,97 @@ class CodexAppServerSession:
         with self._active_turn_lock:
             self._active_turn_id = None
         self._interrupt_event.clear()
+        if self._restricted_proof is not None:
+            self._write_restricted_proof(
+                turn_completed=1,
+                turn_success=int(turn_complete and not result.error and not result.interrupted),
+            )
         return result
+
+    def _start_restricted_proof(
+        self,
+        *,
+        parent_turn_id: str,
+        child_turn_id: Any,
+        expected_capability_sha256: str,
+        initial_dispatches: list[dict[str, Any]],
+    ) -> None:
+        self._refresh_private_home_metadata()
+        invocation_id = os.environ.get("INVOCATION_ID", "")
+        raw_main_pid = os.environ.get("MAINPID", "")
+        gateway_pid = os.getpid()
+        gateway_main_pid = (
+            int(raw_main_pid)
+            if raw_main_pid.isdigit() and int(raw_main_pid) > 0
+            else gateway_pid
+        )
+        child_pid = getattr(getattr(self._client, "_proc", None), "pid", None)
+        identifiers = (parent_turn_id, invocation_id, self._thread_id, child_turn_id)
+        if (
+            any(not isinstance(value, str) or _PROOF_ID.fullmatch(value) is None for value in identifiers)
+            or not isinstance(child_pid, int)
+            or child_pid <= 0
+            or self._realized_capability_sha256 != expected_capability_sha256
+            or self._private_home != 1
+            or self._home_mode != 0o700
+            or self._config_mode != 0o600
+            or self._auth_mode != 0o600
+        ):
+            raise ValueError("turn identity or capability binding is invalid")
+        created_at = time.time()
+        self._restricted_proof = {
+            "parent_turn_id": parent_turn_id,
+            "proof_type": "restricted_codex_execution",
+            "execution_version": 1,
+            "invocation_id": invocation_id,
+            "gateway_pid": gateway_pid,
+            "gateway_main_pid": gateway_main_pid,
+            "runtime": "restricted_codex",
+            "child_pid": child_pid,
+            "child_thread_id": self._thread_id,
+            "child_turn_id": child_turn_id,
+            "sandbox_mode": "read-only",
+            "approval_policy": "never",
+            "network_access": 0,
+            "private_home": self._private_home,
+            "home_mode": self._home_mode,
+            "config_mode": self._config_mode,
+            "auth_mode": self._auth_mode,
+            "realized_capability_sha256": self._realized_capability_sha256,
+            "expected_capability_sha256": expected_capability_sha256,
+            "dispatches": [dict(item) for item in initial_dispatches],
+            "turn_completed": 0,
+            "turn_success": 0,
+            "created_at": created_at,
+            "updated_at": created_at,
+        }
+        self._write_restricted_proof()
+
+    def _write_restricted_proof(self, **changes: Any) -> None:
+        if self._restricted_proof is None or not callable(self._restricted_proof_writer):
+            raise RuntimeError("proof writer is unavailable")
+        self._restricted_proof.update(changes)
+        self._restricted_proof["updated_at"] = max(
+            time.time(), self._restricted_proof["created_at"]
+        )
+        dispatches = self._restricted_proof["dispatches"]
+        row = {key: value for key, value in self._restricted_proof.items() if key != "dispatches"}
+        row.update({
+            "dispatches_json": json.dumps(dispatches, sort_keys=True, separators=(",", ":")),
+            "dispatch_attempted": int(bool(dispatches)),
+            "dispatch_completed": int(bool(dispatches) and all(item["completed"] for item in dispatches)),
+            "result_received": int(bool(dispatches) and all(item["result_received"] for item in dispatches)),
+            "dispatch_success": int(bool(dispatches) and all(item["success"] for item in dispatches)),
+        })
+        self._restricted_proof_writer(row)
+
+    def invalidate_restricted_proof(self) -> bool:
+        """Make the just-finished row ineligible before another runtime answers."""
+        if self._restricted_proof is None:
+            return False
+        self._write_restricted_proof(turn_completed=1, turn_success=0)
+        self._restricted_proof = None
+        return True
 
     def compact_thread(
         self,
@@ -1013,7 +1559,21 @@ class CodexAppServerSession:
         rid = req.get("id")
         params = req.get("params") or {}
 
-        if method == "item/commandExecution/requestApproval":
+        if method == "item/tool/call":
+            self._respond_dynamic_tool_call(rid, params)
+        elif self._restrict_native_tools and method in {
+            "item/commandExecution/requestApproval",
+            "item/fileChange/requestApproval",
+            "item/permissions/requestApproval",
+        }:
+            # These requests prove a native surface escaped containment.
+            # Decline regardless of inherited routing or approval callbacks.
+            self._client.respond(rid, {"decision": "decline"})
+        elif self._restrict_native_tools and method == "mcpServer/elicitation/request":
+            self._client.respond(
+                rid, {"action": "decline", "content": None, "_meta": None}
+            )
+        elif method == "item/commandExecution/requestApproval":
             decision = self._decide_exec_approval(params)
             self._client.respond(rid, {"decision": decision})
         elif method == "item/fileChange/requestApproval":
@@ -1052,6 +1612,75 @@ class CodexAppServerSession:
             self._client.respond_error(
                 rid, code=-32601, message=f"Unsupported method: {method}"
             )
+
+    def _respond_dynamic_tool_call(self, request_id: Any, params: Any) -> None:
+        """Dispatch one registered dynamic tool call, otherwise fail closed."""
+        if self._client is None:
+            return
+        failure = {
+            "success": False,
+            "contentItems": [{"type": "inputText", "text": "Tool call unavailable."}],
+        }
+        if (
+            not self._restrict_native_tools
+            or not isinstance(params, dict)
+            or params.get("threadId") != self._thread_id
+            or params.get("turnId") != self._active_turn_id
+        ):
+            self._client.respond(request_id, failure)
+            return
+        call_id = params.get("callId")
+        tool_name = params.get("tool")
+        arguments = params.get("arguments")
+        allowed = {
+            tool.get("name")
+            for tool in self._dynamic_tools or ()
+            if isinstance(tool, dict) and isinstance(tool.get("name"), str)
+        }
+        if (
+            not isinstance(call_id, str)
+            or not call_id
+            or call_id in self._dynamic_call_ids
+            or not isinstance(tool_name, str)
+            or tool_name not in allowed
+            or not isinstance(arguments, dict)
+            or self._dynamic_tool_handler is None
+        ):
+            self._client.respond(request_id, failure)
+            return
+        self._dynamic_call_ids.add(call_id)
+        dispatch: Optional[dict[str, Any]] = None
+        if self._restricted_proof is not None:
+            dispatches = self._restricted_proof["dispatches"]
+            if len(dispatches) >= 16:
+                self._client.respond(request_id, failure)
+                return
+            dispatch = restricted_dispatch_record(
+                tool_name, call_id, completed=False, result_received=False, success=False,
+            )
+            dispatches.append(dispatch)
+            self._write_restricted_proof()
+        try:
+            output = self._dynamic_tool_handler(tool_name, arguments, call_id)
+        except Exception:
+            logger.warning("Codex dynamic tool dispatch failed: %s", tool_name)
+            self._client.respond(request_id, failure)
+            if dispatch is not None:
+                dispatch["completed"] = True
+                self._write_restricted_proof()
+            return
+        if dispatch is not None:
+            dispatch["result_received"] = True
+        self._client.respond(
+            request_id,
+            {
+                "success": True,
+                "contentItems": [{"type": "inputText", "text": str(output)}],
+            },
+        )
+        if dispatch is not None:
+            dispatch.update(completed=True, success=True)
+            self._write_restricted_proof()
 
     def _decide_exec_approval(self, params: dict) -> str:
         """Decide a Codex exec approval request.

@@ -30,6 +30,8 @@ import logging
 import os
 import sys
 from contextlib import contextmanager
+from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, Dict, Iterator, Optional
 from urllib.parse import quote
 
@@ -167,6 +169,23 @@ def _coerce_port(value: Any, *, default: int = _DEFAULT_PORT) -> int:
         return int(value)
     except (TypeError, ValueError):
         return default
+
+
+def _authenticated_teams_identity(activity: Any) -> tuple[str, str, str] | None:
+    """Return only the authenticated tenant/AAD/conversation triple.
+
+    ``from.id`` is transport metadata, not the Entra identity used for legal
+    session isolation, and must never be used as a fallback.
+    """
+    conversation = getattr(activity, "conversation", None)
+    account = getattr(activity, "from_", None)
+    tenant_id = getattr(conversation, "tenant_id", None)
+    aad_object_id = getattr(account, "aad_object_id", None)
+    conversation_id = getattr(conversation, "id", None)
+    values = (tenant_id, aad_object_id, conversation_id)
+    if any(not isinstance(value, str) or not value.strip() for value in values):
+        return None
+    return tenant_id, aad_object_id, conversation_id
 
 
 class _StaticAccessTokenProvider:
@@ -793,6 +812,58 @@ class TeamsAdapter(BasePlatformAdapter):
         # Used to send cards with the correct conversation type (personal/group/channel).
         self._conv_refs: Dict[str, Any] = {}
 
+    def _persist_home_conversation_reference(self, activity: Any) -> None:
+        """Make the configured home-chat reference available to the API sender.
+
+        This is local metadata only. Hermes never sends notifications through
+        this path; the API consumes the record and remains the connector owner.
+        """
+        destination = os.getenv("TEAMS_CONVERSATION_REFERENCE_STORE_PATH", "").strip()
+        home = self.config.home_channel
+        conversation = getattr(activity, "conversation", None)
+        conversation_id = str(getattr(conversation, "id", "") or "")
+        sender = getattr(activity, "from_", None)
+        user_id = str(getattr(sender, "id", "") or "")
+        service_url = str(getattr(activity, "service_url", "") or "")
+        if not (
+            destination
+            and home is not None
+            and conversation_id == home.chat_id
+            and user_id
+            and service_url
+        ):
+            return
+        recipient = getattr(activity, "recipient", None)
+        bot_id = str(
+            getattr(recipient, "id", "") or getattr(self._app, "id", "") or ""
+        )
+        reference = {
+            "conversation_id": conversation_id,
+            "service_url": service_url,
+            "channel_id": str(getattr(activity, "channel_id", "") or "msteams"),
+            "tenant_id": str(getattr(conversation, "tenant_id", "") or "") or None,
+            "bot_id": bot_id or None,
+            "user_id": user_id,
+            "updated_at": datetime.now(UTC).isoformat(),
+        }
+        path = Path(destination)
+        try:
+            records = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+            references = records.get("references") if isinstance(records, dict) else None
+            if not isinstance(references, dict):
+                references = {}
+            references[user_id] = reference
+            path.parent.mkdir(parents=True, exist_ok=True)
+            temporary = path.with_suffix(f"{path.suffix}.tmp")
+            temporary.write_text(
+                json.dumps({"schema_version": 1, "references": references}),
+                encoding="utf-8",
+            )
+            temporary.chmod(0o600)
+            os.replace(temporary, path)
+        except (OSError, TypeError, ValueError):
+            logger.warning("[teams] Could not persist configured home conversation reference")
+
     async def connect(self, *, is_reconnect: bool = False) -> bool:
         # Defensive re-check: create_adapter() already ran the installer
         # (ensure_deps_fn) if deps were missing, but connect() can also be
@@ -933,10 +1004,17 @@ class TeamsAdapter(BasePlatformAdapter):
         if msg_id and self._dedup.is_duplicate(msg_id):
             return
 
+        identity = _authenticated_teams_identity(activity)
+        if identity is None:
+            logger.warning(
+                "[teams] message rejected: authenticated tenant, aad_object_id, or conversation missing"
+            )
+            return
+        tenant_id, aad_object_id, conv_id = identity
+
         # Cache the conversation reference for proactive sends (approval cards, etc.)
-        conv_id = getattr(activity.conversation, "id", None)
-        if conv_id:
-            self._conv_refs[conv_id] = ctx.conversation_ref
+        self._conv_refs[conv_id] = ctx.conversation_ref
+        self._persist_home_conversation_reference(activity)
 
         # Extract text — strip bot @mentions
         text = ""
@@ -961,16 +1039,15 @@ class TeamsAdapter(BasePlatformAdapter):
 
         # Build source
         from_account = activity.from_
-        user_id = getattr(from_account, "aad_object_id", None) or getattr(from_account, "id", "")
         user_name = getattr(from_account, "name", None) or ""
 
         source = self.build_source(
             chat_id=conv.id,
             chat_name=getattr(conv, "name", None) or "",
             chat_type=chat_type,
-            user_id=str(user_id),
+            user_id=aad_object_id,
             user_name=user_name,
-            guild_id=getattr(conv, "tenant_id", None) or self._tenant_id,
+            scope_id=tenant_id,
         )
 
         # Handle attachments (images, documents, video, audio)
@@ -1100,6 +1177,43 @@ class TeamsAdapter(BasePlatformAdapter):
                 body=AdaptiveCardActionMessageResponse(value="Unknown action."),
             )
 
+        identity = _authenticated_teams_identity(ctx.activity)
+        if identity is None:
+            logger.warning(
+                "[teams] card action rejected: authenticated tenant, aad_object_id, or conversation missing"
+            )
+            return InvokeResponse(
+                status=200,
+                body=AdaptiveCardActionMessageResponse(value="⛔ Authenticated Teams identity required."),
+            )
+        tenant_id, aad_object_id, conversation_id = identity
+        conversation = ctx.activity.conversation
+        conversation_type = getattr(conversation, "conversation_type", None) or ""
+        chat_type = {
+            "personal": "dm",
+            "groupChat": "group",
+            "channel": "channel",
+        }.get(conversation_type, "dm")
+        source = self.build_source(
+            chat_id=conversation_id,
+            chat_name=getattr(conversation, "name", None) or "",
+            chat_type=chat_type,
+            user_id=aad_object_id,
+            user_name=getattr(ctx.activity.from_, "name", None) or "",
+            scope_id=tenant_id,
+        )
+        from gateway.session import build_session_key
+        try:
+            expected_session_key = build_session_key(source, profile=source.profile)
+        except ValueError:
+            expected_session_key = ""
+        if session_key != expected_session_key:
+            logger.warning("[teams] card action rejected: session identity mismatch")
+            return InvokeResponse(
+                status=200,
+                body=AdaptiveCardActionMessageResponse(value="⛔ Session identity mismatch."),
+            )
+
         # Only authorized users may click approval buttons.
         # Default-deny: require either TEAMS_ALLOWED_USERS or an explicit
         # TEAMS_ALLOW_ALL_USERS=true opt-in. Without one of these set, the
@@ -1120,11 +1234,9 @@ class TeamsAdapter(BasePlatformAdapter):
                         value="⛔ Approval buttons require TEAMS_ALLOWED_USERS to be configured."
                     ),
                 )
-            from_account = ctx.activity.from_
-            clicker_id = getattr(from_account, "aad_object_id", None) or getattr(from_account, "id", "")
             allowed_ids = {uid.strip() for uid in allowed_csv.split(",") if uid.strip()}
-            if "*" not in allowed_ids and clicker_id not in allowed_ids:
-                logger.warning("[teams] Unauthorized card action by %s — ignoring", clicker_id)
+            if "*" not in allowed_ids and aad_object_id not in allowed_ids:
+                logger.warning("[teams] Unauthorized card action — ignoring")
                 return InvokeResponse(
                     status=200,
                     body=AdaptiveCardActionMessageResponse(value="⛔ Not authorized."),

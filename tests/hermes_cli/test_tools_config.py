@@ -33,6 +33,64 @@ from hermes_cli.tools_config import (
 )
 
 
+def test_explicit_empty_platform_toolsets_is_absolute_tool_denial():
+    """An explicit [] blocks native recovery and default MCP auto-adds."""
+    config = {
+        "platform_toolsets": {"cli": []},
+        "mcp_servers": {"default-mcp": {"enabled": True}},
+    }
+
+    with (
+        patch(
+            "hermes_cli.tools_config._get_plugin_toolset_keys",
+            side_effect=AssertionError("an explicit [] must return before plugin discovery"),
+        ),
+        patch(
+            "hermes_cli.tools_config.enabled_mcp_server_names",
+            side_effect=AssertionError("an explicit [] must return before MCP defaults"),
+        ),
+    ):
+        assert _get_platform_tools(config, "cli") == set()
+
+
+def test_platform_lists_do_not_cross_fallback_between_cli_and_desktop():
+    config = {
+        "platform_toolsets": {
+            "cli": [],
+            "desktop": ["selected-alpha", "selected-gamma"],
+        },
+    }
+
+    assert _get_platform_tools(config, "cli") == set()
+    assert _get_platform_tools(config, "desktop") == {
+        "selected-alpha",
+        "selected-gamma",
+    }
+
+
+def test_absent_platform_toolsets_keeps_default_mcp_servers():
+    """Only an explicitly present [] is a denial; the absent key keeps defaults."""
+    with patch(
+        "hermes_cli.tools_config.enabled_mcp_server_names",
+        return_value={"default-mcp"},
+    ):
+        assert "default-mcp" in _get_platform_tools({}, "cli")
+
+
+def test_explicit_nonempty_platform_toolsets_keeps_mcp_allowlist():
+    """A nonempty platform list still limits MCP servers to its selection."""
+    config = {"platform_toolsets": {"cli": ["approved-mcp"]}}
+
+    with patch(
+        "hermes_cli.tools_config.enabled_mcp_server_names",
+        return_value={"approved-mcp", "other-mcp"},
+    ):
+        enabled = _get_platform_tools(config, "cli")
+
+    assert "approved-mcp" in enabled
+    assert "other-mcp" not in enabled
+
+
 
 
 def test_all_invalid_platform_toolsets_logs_runtime_warning(caplog):

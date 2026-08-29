@@ -5350,3 +5350,51 @@ class TestFts5SanitizerCharacterClass:
         # text; keep % intact there (pre-existing contract).
         sanitized = self._sanitize("完成50%")
         assert "%" in sanitized
+
+
+def test_restricted_execution_proof_schema_and_fixed_upsert(tmp_path):
+    db = SessionDB(db_path=tmp_path / "state.db")
+    proof = {
+        "parent_turn_id": "parent-1", "proof_type": "restricted_codex_execution",
+        "execution_version": 1, "invocation_id": "invocation-1",
+        "gateway_pid": 10, "gateway_main_pid": 10, "runtime": "restricted_codex",
+        "child_pid": 11, "child_thread_id": "thread-1", "child_turn_id": "turn-1",
+        "sandbox_mode": "read-only", "approval_policy": "never", "network_access": 0,
+        "private_home": 1, "home_mode": 0o700, "config_mode": 0o600,
+        "auth_mode": 0o600,
+        "realized_capability_sha256": "a" * 64, "expected_capability_sha256": "a" * 64,
+        "dispatches_json": "[]", "dispatch_attempted": 0, "dispatch_completed": 0,
+        "result_received": 0, "dispatch_success": 0, "turn_completed": 0, "turn_success": 0,
+        "created_at": 100.0, "updated_at": 100.0,
+    }
+    db.write_restricted_execution_proof(proof)
+    proof.update(turn_completed=1, turn_success=1, created_at=200.0, updated_at=201.0)
+    db.write_restricted_execution_proof(proof)
+    row = db._conn.execute(
+        "SELECT * FROM restricted_execution_proofs WHERE parent_turn_id = ?", ("parent-1",)
+    ).fetchone()
+    assert dict(row) == {**proof, "created_at": 100.0}
+    columns = {item[1] for item in db._conn.execute("PRAGMA table_info(restricted_execution_proofs)")}
+    assert columns == set(proof)
+    assert not columns & {"prompt", "content", "arguments", "result", "codex_home", "temp_path"}
+    with pytest.raises(ValueError, match="shape"):
+        db.write_restricted_execution_proof({**proof, "content": "must-not-store"})
+    db.close()
+
+
+def test_existing_state_db_adds_restricted_proof_table_without_data_loss(tmp_path):
+    path = tmp_path / "state.db"
+    db = SessionDB(db_path=path)
+    db.create_session(session_id="existing-session", source="teams")
+    db._conn.execute("DROP TABLE restricted_execution_proofs")
+    db._conn.commit()
+    db.close()
+
+    reopened = SessionDB(db_path=path)
+    assert reopened.get_session("existing-session") is not None
+    columns = {
+        item[1]
+        for item in reopened._conn.execute("PRAGMA table_info(restricted_execution_proofs)")
+    }
+    assert {"proof_type", "execution_version", "private_home", "created_at", "updated_at"} <= columns
+    reopened.close()

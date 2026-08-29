@@ -223,7 +223,15 @@ class TestKillStaleDashboardPosix:
 
 
     def test_user_scope_restart_never_falls_back_to_system_or_sudo(self, capsys):
-        """A user unit is discovered and restarted through ``systemctl --user``."""
+        """A user unit is discovered and restarted through ``systemctl --user``.
+
+        Updated for the restart-verification contract: ``restart`` returning 0
+        is no longer treated as success — the updater now issues ``systemctl
+        show`` and confirms the unit reached ``active/running`` with a real
+        PID.  This test asserts (a) the unit is restarted via ``--user`` only,
+        (b) the new ``show`` verification call is made, and (c) no ``sudo`` or
+        bare ``systemctl`` (system-scope) fallback ever fires.
+        """
         calls: list[list[str]] = []
 
         def fake_run(args, *a, **kw):
@@ -236,6 +244,18 @@ class TestKillStaleDashboardPosix:
                 return MagicMock(returncode=0, stdout="enabled\n", stderr="")
             if args == ["systemctl", "--user", "restart", "hermes-dashboard.service"]:
                 return MagicMock(returncode=0, stdout="", stderr="")
+            if args[0] == "systemctl" and "show" in args:
+                # Healthy unit: active, running, real PID.
+                show_out = (
+                    "LoadState=loaded\n"
+                    "ActiveState=active\n"
+                    "SubState=running\n"
+                    "MainPID=4321\n"
+                    "Result=success\n"
+                    "ExecMainCode=0\n"
+                    "ExecMainStatus=0\n"
+                )
+                return MagicMock(returncode=0, stdout=show_out, stderr="")
             raise AssertionError(f"unexpected subprocess.run call: {args}")
 
         with patch("subprocess.run", side_effect=fake_run), \
@@ -243,16 +263,42 @@ class TestKillStaleDashboardPosix:
              patch("os.kill") as kill:
             _kill_stale_dashboard_processes(restart_managed=True)
 
-        assert calls == [
-            ["systemctl", "--user", "list-unit-files", "hermes-dashboard.service", "--no-legend", "--no-pager"],
-            ["systemctl", "--user", "is-active", "hermes-dashboard.service"],
-            ["systemctl", "--user", "is-enabled", "hermes-dashboard.service"],
-            ["systemctl", "--user", "restart", "hermes-dashboard.service"],
-        ]
+        # Restart via --user, then the new show verification call.
+        assert ["systemctl", "--user", "restart", "hermes-dashboard.service"] in calls
+        assert any(c[:2] == ["systemctl", "--user"] and "show" in c for c in calls)
+        # No system-scope or sudo fallback.
         assert all(call[:1] != ["sudo"] and call[:2] != ["systemctl"] for call in calls)
         find_pids.assert_not_called()
         kill.assert_not_called()
         assert "✓ restarted hermes-dashboard.service" in capsys.readouterr().out
+
+    def test_dashboard_restart_verification_failure_is_not_reported_as_success(self, capsys):
+        """One accepted restart still fails when the unit never becomes healthy."""
+        live = sys.modules["hermes_cli.main"]
+        calls: list[list[str]] = []
+
+        def fake_run(args, *a, **kw):
+            calls.append(list(args))
+            if "list-unit-files" in args:
+                return MagicMock(returncode=0, stdout="hermes-dashboard.service enabled\n", stderr="")
+            if "is-active" in args:
+                return MagicMock(returncode=0, stdout="active\n", stderr="")
+            if "is-enabled" in args:
+                return MagicMock(returncode=0, stdout="enabled\n", stderr="")
+            if "restart" in args:
+                return MagicMock(returncode=0, stdout="", stderr="")
+            raise AssertionError(f"unexpected subprocess.run call: {args}")
+
+        with patch.object(live.subprocess, "run", side_effect=fake_run), \
+             patch.object(live, "_verify_systemd_unit_running", return_value=False) as verify, \
+             patch.object(live, "_systemd_failure_detail", return_value="Result=start-limit-hit"):
+            assert _restart_managed_dashboard_service("test") is False
+
+        assert calls.count(["systemctl", "--user", "restart", "hermes-dashboard.service"]) == 1
+        verify.assert_called_once_with("hermes-dashboard.service", verify_timeout=20.0)
+        out = capsys.readouterr().out
+        assert "✗ hermes-dashboard.service restart accepted but unit did not reach running" in out
+        assert "✓ restarted hermes-dashboard.service" not in out
 
 
 

@@ -12,6 +12,8 @@ session's own ``source`` (``session.create``'s ``source: 'desktop'``), so the
 answer is identical on every connection topology.
 """
 
+from types import SimpleNamespace
+
 import pytest
 
 import tui_gateway.server as server
@@ -43,8 +45,8 @@ def no_desktop_env(monkeypatch):
 
 
 class TestDesktopUiToolset:
-    def test_holds_exactly_the_gui_affordances(self):
-        assert set(resolve_toolset("desktop_ui")) == GUI_TOOLS
+    def test_static_bundle_holds_exactly_the_gui_affordances(self):
+        assert set(resolve_toolset("desktop_ui", include_registry=False)) == GUI_TOOLS
 
     def test_stays_off_the_core_tool_list(self):
         """Core ships on every API call — a GUI-only tool must not be there."""
@@ -83,6 +85,78 @@ class TestSurfaceResolution:
 
 
 class TestResolverPlumbing:
+    def test_explicit_desktop_profile_is_the_exact_containment_shape(
+        self, no_desktop_env
+    ):
+        import agent.coding_context as cc
+        import agent.codex_runtime as runtime
+        import hermes_cli.config as config_mod
+
+        legal_toolsets = ["selected-alpha", "selected-gamma"]
+        no_desktop_env.setattr(cc, "coding_selection", lambda **_: ["coding"])
+        no_desktop_env.setattr(
+            config_mod,
+            "load_config",
+            lambda: {
+                "platform_toolsets": {
+                    "cli": [],
+                    "desktop": legal_toolsets,
+                    "tui": ["memory"],
+                }
+            },
+        )
+
+        enabled = server._load_enabled_toolsets("desktop")
+        assert enabled == legal_toolsets
+        assert runtime._is_legal_assistant_codex_child(
+            SimpleNamespace(
+                enabled_toolsets=enabled,
+                _legal_assistant_containment=True,
+            )
+        )
+
+    def test_explicit_tui_profile_does_not_cross_fallback_to_desktop(
+        self, no_desktop_env
+    ):
+        import agent.coding_context as cc
+        import hermes_cli.config as config_mod
+
+        no_desktop_env.setattr(cc, "coding_selection", lambda **_: None)
+        no_desktop_env.setattr(
+            config_mod,
+            "load_config",
+            lambda: {
+                "platform_toolsets": {
+                    "desktop": ["selected-alpha"],
+                    "tui": ["memory"],
+                }
+            },
+        )
+
+        assert server._load_enabled_toolsets("tui") == ["memory"]
+
+    def test_explicit_desktop_resolution_failure_blocks_before_posture(
+        self, no_desktop_env
+    ):
+        import agent.coding_context as cc
+        import hermes_cli.config as config_mod
+        import hermes_cli.tools_config as tools_config
+
+        no_desktop_env.setattr(cc, "coding_selection", lambda **_: pytest.fail("posture"))
+        no_desktop_env.setattr(
+            config_mod,
+            "load_config",
+            lambda: {"platform_toolsets": {"desktop": ["selected-alpha"]}},
+        )
+        no_desktop_env.setattr(
+            tools_config,
+            "_get_platform_tools",
+            lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("broken desktop config")),
+        )
+
+        with pytest.raises(RuntimeError, match="broken desktop config"):
+            server._load_enabled_toolsets("desktop")
+
     def test_posture_path_folds_in_the_session_surface(self, no_desktop_env):
         """Focus-mode returns early — the surface toolsets must survive it."""
         import agent.coding_context as cc

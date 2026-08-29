@@ -8694,8 +8694,19 @@ def _restart_managed_dashboard_service(
             errors.append(f"{' '.join(command)}: {e}")
             continue
         if result.returncode == 0:
-            print(f"    ✓ restarted {unit}")
-            return True
+            # A 0 exit from `systemctl restart` is NOT sufficient: the unit
+            # can be accepted by the bus yet never reach running (e.g. a prior
+            # start-limit hit).  Verify it actually came up before claiming
+            # success — otherwise a dead unit would print a false checkmark.
+            if _verify_systemd_unit_running(unit, verify_timeout=20.0):
+                print(f"    ✓ restarted {unit}")
+                return True
+            detail = _systemd_failure_detail(unit)
+            print(f"    ✗ {unit} restart accepted but unit did not reach running")
+            if detail:
+                print(f"      {detail}")
+            return False
+
         errors.append(
             f"{' '.join(command)}: {(result.stderr or result.stdout or '').strip()}"
         )
@@ -8776,47 +8787,200 @@ def _get_pid_cgroup_path(pid: int) -> str | None:
     return None
 
 
-def _try_restart_systemd_service(svc_name: str, cgroup_path: str | None = None) -> bool:
-    """Attempt to restart *svc_name* via systemctl.
+def _systemd_service_state(svc_name: str) -> dict[str, str] | None:
+    """Return parsed ``systemctl show`` key/values for *svc_name*, or None.
 
-    Uses ``systemctl --user`` for user-scope services and ``systemctl``
-    for system-scope services.  Returns ``True`` on success.
+    Best-effort: returns ``None`` on any scan error (missing systemctl,
+    non-zero probe, timeout) so callers degrade to "unknown" rather than
+    raising.  Only the union of keys listed below is guaranteed present when
+    a dict is returned; missing keys appear as empty strings.
     """
-    scope = _extract_scope_from_cgroup(cgroup_path) if cgroup_path else None
-    if scope == "user":
-        cmd = ["systemctl", "--user", "restart", svc_name]
-    elif scope == "system":
-        cmd = ["systemctl", "restart", svc_name]
-    else:
-        # Unknown scope — try system first, then user
-        cmd = None
-        for candidate in (
-            ["systemctl", "restart", svc_name],
-            ["systemctl", "--user", "restart", svc_name],
-        ):
-            try:
-                r = subprocess.run(
-                    candidate,
-                    capture_output=True,
-                    text=True, encoding="utf-8", errors="replace",
-                    timeout=15,
-                )
-                if r.returncode == 0:
-                    return True
-            except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+    keys = [
+        "ActiveState",
+        "SubState",
+        "MainPID",
+        "Result",
+        "ExecMainCode",
+        "ExecMainStatus",
+        "LoadState",
+        "StartLimitBurst",
+        "StartLimitIntervalUSec",
+        "Names",
+    ]
+    # Probe user scope first (Hermes installs Linux services in the user
+    # systemd scope by default), then fall back to the system manager.
+    for scope in (("--user",), ()):
+        try:
+            r = subprocess.run(
+                ["systemctl", *scope, "show", svc_name, "--no-pager",
+                 "-p", ",".join(keys)],
+                capture_output=True,
+                text=True, encoding="utf-8", errors="replace",
+                timeout=15,
+            )
+        except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+            continue
+        if r.returncode != 0:
+            continue
+        out = (r.stdout or "").strip()
+        if not out:
+            continue
+        state: dict[str, str] = {}
+        for line in out.splitlines():
+            if "=" not in line:
                 continue
+            k, _, v = line.partition("=")
+            state[k.strip()] = v.strip()
+        # Confirm the unit actually exists (LoadState) before trusting it.
+        if state.get("LoadState") in ("loaded", "transient", "merged"):
+            return state
+    return None
+
+
+def _systemd_unit_healthy(svc_name: str) -> bool:
+    """True only when the unit has actually reached active/running with a PID.
+
+    ``systemctl --user restart`` returning 0 is NOT sufficient: a unit can be
+    accepted by the bus and reported as restarting yet never spawn (e.g. a
+    prior start-limit hit, or a blocked unit state) — exactly the asymmetry
+    seen after a Hermes update where one ``hermes serve`` unit came back and
+    another stayed dead.  We require the process to exist: ::
+
+        ActiveState == active and SubState == running and int(MainPID) > 0
+    """
+    state = _systemd_service_state(svc_name)
+    if not state:
+        # Unknown/unqueryable — treat as not healthy (caller must report).
+        return False
+    try:
+        main_pid = int(state.get("MainPID", "0") or "0")
+    except ValueError:
+        main_pid = 0
+    return (
+        state.get("ActiveState") == "active"
+        and state.get("SubState") == "running"
+        and main_pid > 0
+    )
+
+
+def _systemd_failure_detail(svc_name: str) -> str:
+    """Render a compact, human-readable failure summary for *svc_name*.
+
+    Surfaces the fields an operator needs to triage a restart that was
+    accepted but never reached running: ``Result`` (e.g. ``success`` for a
+    clean TERM-stop, ``start-limit-hit``, ``exit-code``), ``ExecMainCode``/
+    ``ExecMainStatus`` (the last process exit/wait status), and the
+    start-limit counters.  Returns an empty string when the unit is
+    unqueryable so callers degrade gracefully.
+    """
+    state = _systemd_service_state(svc_name)
+    if not state:
+        return ""
+    parts = [
+        f"Result={state.get('Result', '?')}",
+        f"SubState={state.get('SubState', '?')}",
+        f"ActiveState={state.get('ActiveState', '?')}",
+        f"ExecMainCode={state.get('ExecMainCode', '?')}",
+        f"ExecMainStatus={state.get('ExecMainStatus', '?')}",
+        f"StartLimitBurst={state.get('StartLimitBurst', '?')}",
+        f"StartLimitIntervalUSec={state.get('StartLimitIntervalUSec', '?')}",
+    ]
+    return " ".join(parts)
+
+
+def _try_restart_systemd_service(
+    svc_name: str,
+    cgroup_path: str | None = None,
+    *,
+    verify_timeout: float = 20.0,
+    poll_interval: float = 0.5,
+) -> bool:
+    """Restart *svc_name* via systemctl AND verify it actually reached running.
+
+    Unlike the old implementation (which trusted ``restart``'s exit code),
+    this treats ``systemctl restart`` as a *request* and then polls
+    ``systemctl show`` for a bounded window, requiring::
+
+        ActiveState == active and SubState == running and MainPID > 0
+
+    If the unit is still inactive/dead/failed or never obtains a PID after
+    ``verify_timeout`` seconds, it performs **at most one** bounded recovery
+    attempt — ``systemctl reset-failed`` followed by a plain ``systemctl
+    start`` (not another restart loop) — and re-verifies.  This is consistent
+    with the existing update semantics (the gateway path already uses
+    ``reset-failed`` then ``restart``) and never loops indefinitely.
+
+    Returns ``True`` only when the unit is confirmed healthy (running with a
+    real PID).  Never raises; best-effort on missing systemctl/timeout.
+    """
+    if sys.platform == "win32":
         return False
 
-    try:
-        r = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True, encoding="utf-8", errors="replace",
-            timeout=15,
-        )
-        return r.returncode == 0
-    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
-        return False
+    scope = _extract_scope_from_cgroup(cgroup_path) if cgroup_path else None
+
+    def _build(subcmd: str) -> list[str]:
+        if scope == "user":
+            return ["systemctl", "--user", subcmd, svc_name]
+        if scope == "system":
+            return ["systemctl", subcmd, svc_name]
+        # Unknown scope — systemctl --user/system both accept the same verbs;
+        # prefer user and let a non-zero returncode fall through.
+        return ["systemctl", "--user", subcmd, svc_name]
+
+    def _run(cmd: list[str]) -> int:
+        try:
+            r = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True, encoding="utf-8", errors="replace",
+                timeout=15,
+            )
+            return r.returncode
+        except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+            return -1
+
+    # Request the restart, then verify state regardless of its exit code:
+    # exit 0 alone can still be a false success.
+    _run(_build("restart"))
+    healthy = _systemd_unit_healthy(svc_name)
+    if healthy:
+        return True
+
+    # Step 2: one bounded recovery attempt — clear failure state, then start.
+    _run(_build("reset-failed"))
+    _run(_build("start"))
+    # Step 3: bounded poll for running + PID.
+    deadline = _time.monotonic() + verify_timeout
+    while _time.monotonic() < deadline:
+        if _systemd_unit_healthy(svc_name):
+            return True
+        _time.sleep(poll_interval)
+    return _systemd_unit_healthy(svc_name)
+
+
+def _verify_systemd_unit_running(
+    unit: str,
+    *,
+    verify_timeout: float = 20.0,
+    poll_interval: float = 0.5,
+) -> bool:
+    """Poll a just-restarted unit until it is active/running with a PID.
+
+    Used by ``_restart_managed_dashboard_service`` so the single hardcoded
+    ``hermes-dashboard.service`` is no longer reported as "restarted" merely
+    because its one ``systemctl restart`` request exited 0.  It makes no
+    systemctl request itself; it only polls ``systemctl show`` for a bounded
+    window and requires active/running/PID>0.
+
+    Returns ``True`` only when the unit is confirmed healthy.  Never loops
+    indefinitely.  Best-effort on missing systemctl/timeout.
+    """
+    deadline = _time.monotonic() + verify_timeout
+    while _time.monotonic() < deadline:
+        if _systemd_unit_healthy(unit):
+            return True
+        _time.sleep(poll_interval)
+    return _systemd_unit_healthy(unit)
 
 
 def _dashboard_cmdline_for_pid(pid: int) -> list[str] | None:

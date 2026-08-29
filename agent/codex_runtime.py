@@ -19,13 +19,128 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import time
-from types import SimpleNamespace
-from typing import Any, Callable, Dict, List
+import uuid
+from types import MappingProxyType, SimpleNamespace
+from typing import Any, Callable, Dict, List, Mapping
 
 from agent.stream_single_writer import claim_stream_writer, stream_writer_is_current
 
 logger = logging.getLogger(__name__)
+
+_OBLIGATION_CURRENT_STATE = re.compile(r"\b(?:email )?obligations?\b", re.I)
+_OBLIGATION_REFERENCE = re.compile(r"\bfirm-index-[a-f0-9]{32}\b", re.I)
+_OBLIGATION_LIST_INTENT = re.compile(
+    r"\b(?:list|show|what|which|open|current|recent|created|resolved|closed|"
+    r"attention|outstanding|follow-?up|due)\b", re.I,
+)
+_OBLIGATION_EXISTENTIAL = re.compile(
+    r"\b(?:do\s+i\s+have|are\s+there|is\s+there)\s+(?:any\s+)?"
+    r"(?:email\s+)?obligations?\s*[?.!]*\s*$", re.I,
+)
+_OBLIGATION_DEADLINE_QUESTION = re.compile(
+    r"\b(?:what(?:'s|\s+is)\s+due|what\s+needs?\s+my\s+attention)\s+(?:today|tomorrow)\b", re.I,
+)
+
+
+def _required_obligation_tool(message: str) -> str | None:
+    text = message.lower()
+    if _OBLIGATION_REFERENCE.search(text):
+        return "get_email_obligation"
+    if not _OBLIGATION_CURRENT_STATE.search(text):
+        return "list_email_obligations" if _OBLIGATION_DEADLINE_QUESTION.search(text) else None
+    if "monitor" in text and "status" in text:
+        return "get_email_obligation_monitor_status"
+    if re.search(r"\b(?:this|that|specific)\s+obligation\b", text, re.I):
+        return "get_email_obligation"
+    if _OBLIGATION_LIST_INTENT.search(text) or _OBLIGATION_EXISTENTIAL.search(text):
+        return "list_email_obligations"
+    return None
+
+
+def _has_successful_obligation_result(
+    messages: list[dict[str, Any]], required_tool: str, trusted_targets: Mapping[str, str],
+) -> bool:
+    if not trusted_targets.get(required_tool):
+        return False
+    pending_call_ids: set[str] = set()
+    for message in messages:
+        if message.get("role") == "assistant" and message.get("codex_event_type") == "dynamicToolCall":
+            for call in message.get("tool_calls") or []:
+                function = call.get("function") if isinstance(call, dict) else None
+                if (
+                    isinstance(function, dict) and function.get("name") == required_tool
+                    and isinstance(call.get("id"), str) and call["id"]
+                ):
+                    pending_call_ids.add(call["id"])
+        elif (
+            message.get("role") == "tool"
+            and message.get("codex_dynamic_tool_succeeded") is True
+            and message.get("tool_call_id") in pending_call_ids
+        ):
+            return True
+    return False
+
+
+def _obligation_tool_arguments(message: str, required_tool: str) -> dict[str, Any]:
+    text = message.lower()
+    if required_tool == "list_email_obligations":
+        if "recent" in text and re.search(r"\b(?:resolved|closed)\b", text):
+            return {"view": "recent_resolved"}
+        if "recent" in text or "created" in text:
+            return {"view": "recent_created"}
+        return {"view": "open"}
+    if required_tool == "get_email_obligation":
+        match = _OBLIGATION_REFERENCE.search(message)
+        return {"obligation_ref": match.group(0)} if match else {}
+    if required_tool == "get_email_obligation_monitor_status":
+        return {}
+    raise ValueError("unapproved canonical obligation tool")
+
+
+def _canonical_tool_result_succeeded(output: Any) -> bool:
+    if isinstance(output, str):
+        try:
+            output = json.loads(output)
+        except (TypeError, ValueError):
+            return False
+    return isinstance(output, dict) and not output.get("error") and output.get("success") is not False
+
+
+def _dynamic_tool_unavailable_refusal(turn: Any, dynamic_tools: list[dict]) -> bool:
+    """Detect the backend's completed, tool-less refusal for an allowed tool."""
+    text = str(getattr(turn, "final_text", "") or "").casefold()
+    return (
+        not getattr(turn, "interrupted", False)
+        and getattr(turn, "error", None) is None
+        and getattr(turn, "tool_iterations", 0) == 0
+        and "unavailable" in text
+        and any(
+            isinstance(tool.get("name"), str)
+            and tool["name"].casefold() in text
+            for tool in dynamic_tools
+            if isinstance(tool, dict)
+        )
+    )
+
+
+def _project_trusted_obligation_call(
+    tool_name: str, arguments: dict[str, Any], call_id: str, *,
+    output: Any = None, error: Exception | None = None,
+) -> list[dict[str, Any]]:
+    succeeded = error is None
+    return [{
+        "role": "assistant", "content": None, "codex_event_type": "dynamicToolCall",
+        "tool_calls": [{"id": call_id, "type": "function", "function": {
+            "name": tool_name,
+            "arguments": json.dumps(arguments, ensure_ascii=False, sort_keys=True),
+        }}],
+    }, {
+        "role": "tool", "tool_call_id": call_id,
+        "content": str(output) if succeeded else "Tool call unavailable.",
+        "codex_dynamic_tool_succeeded": succeeded,
+    }]
 
 
 def _codex_request_failure_details(error: BaseException) -> tuple[int | None, str]:
@@ -85,6 +200,109 @@ def _log_codex_request_failure(
         exception_chain,
         getattr(agent, "model", "unknown"),
     )
+
+
+def _legal_assistant_containment_configured(agent: Any) -> bool:
+    """Read the explicit, default-off Wolff Legal Assistant marker."""
+    test_marker = getattr(agent, "_legal_assistant_containment", None)
+    if isinstance(test_marker, bool):
+        return test_marker
+    try:
+        from hermes_cli.config import load_config_readonly
+
+        config = load_config_readonly()
+        agent_config = config.get("agent") if isinstance(config, dict) else None
+        return isinstance(agent_config, dict) and agent_config.get(
+            "codex_legal_assistant_containment"
+        ) is True
+    except Exception:
+        return False
+
+
+def _is_legal_assistant_codex_child(agent: Any) -> bool:
+    """Whether this agent has one explicit, nonempty profile toolset selection."""
+    enabled = getattr(agent, "enabled_toolsets", None)
+    return (
+        _legal_assistant_containment_configured(agent)
+        and isinstance(enabled, (list, tuple))
+        and bool(enabled)
+        and all(isinstance(toolset, str) and toolset for toolset in enabled)
+        and len(set(enabled)) == len(enabled)
+    )
+
+
+def _legal_assistant_codex_child_spec(agent) -> tuple[
+    str, list[dict[str, Any]], Mapping[str, str], Mapping[str, frozenset[str]], frozenset[str]
+]:
+    """Build the strict MCP-only child surface from the profile's selection."""
+    prompt = getattr(agent, "_cached_system_prompt", None)
+    enabled = getattr(agent, "enabled_toolsets", None)
+    if not isinstance(prompt, str) or not prompt.strip():
+        raise ValueError("Legal Assistant Codex instructions are missing")
+    if not _is_legal_assistant_codex_child(agent):
+        raise ValueError("Legal Assistant Codex toolset isolation is not proven")
+
+    try:
+        from model_tools import get_tool_definitions
+        from tools.mcp_tool import _mcp_tool_server_names, mcp_prefixed_tool_name
+
+        raw_tools = get_tool_definitions(
+            enabled_toolsets=list(enabled),
+            disabled_toolsets=getattr(agent, "disabled_toolsets", None),
+            quiet_mode=True,
+            skip_tool_search_assembly=True,
+        ) or []
+        registered = dict(_mcp_tool_server_names)
+    except Exception as exc:
+        raise ValueError("Legal Assistant Codex schema provenance is unavailable") from exc
+
+    dynamic_tools: list[dict[str, Any]] = []
+    targets: dict[str, str] = {}
+    fields: dict[str, frozenset[str]] = {}
+    seen_registered: set[str] = set()
+    for tool in raw_tools:
+        function = tool.get("function") if isinstance(tool, dict) else None
+        if not isinstance(function, dict):
+            raise ValueError("Legal Assistant Codex received a malformed tool schema")
+        registered_name = function.get("name")
+        parameters = function.get("parameters")
+        server = registered.get(registered_name) if isinstance(registered_name, str) else None
+        if not isinstance(server, str) or server not in enabled:
+            raise ValueError("Legal Assistant Codex received an unapproved tool")
+        prefix = mcp_prefixed_tool_name(server, "")
+        alias = registered_name.removeprefix(prefix)
+        if not alias or alias == registered_name or alias in targets or registered_name in seen_registered:
+            raise ValueError("Legal Assistant Codex received an unapproved tool")
+        if (
+            not isinstance(parameters, dict)
+            or parameters.get("type") != "object"
+            or parameters.get("additionalProperties") is not False
+            or not isinstance(parameters.get("properties"), dict)
+            or not isinstance(parameters.get("required", []), list)
+            or len(set(parameters.get("required", []))) != len(parameters.get("required", []))
+            or not set(parameters.get("required", [])).issubset(parameters["properties"])
+            or any(
+                not isinstance(name, str) or not name or not isinstance(value, dict)
+                for name, value in parameters["properties"].items()
+            )
+            or any(not isinstance(name, str) or not name for name in parameters.get("required", []))
+            or not isinstance(function.get("description"), str)
+            or not function["description"].strip()
+        ):
+            raise ValueError("Legal Assistant Codex schema is malformed or permissive")
+        seen_registered.add(registered_name)
+        targets[alias] = registered_name
+        fields[alias] = frozenset(parameters["properties"])
+        dynamic_tools.append({
+            "type": "function",
+            "name": alias,
+            "description": str(function.get("description") or ""),
+            "inputSchema": parameters,
+        })
+
+    if not dynamic_tools:
+        raise ValueError("Legal Assistant Codex schema set is incomplete or duplicated")
+    return prompt, dynamic_tools, MappingProxyType(targets), MappingProxyType(fields), frozenset()
 
 
 def _coerce_usage_int(value: Any) -> int:
@@ -708,8 +926,82 @@ def run_codex_app_server_turn(
     from agent.transports.codex_app_server_session import (
         CodexAppServerSession,
         _ServerRequestRouting,
+        _PROOF_ID,
+        _RESTRICTED_CONFIG,
+        _PROOF_ID,
+        restricted_capability_digest,
+        restricted_dispatch_record,
     )
 
+    containment_configured = _legal_assistant_containment_configured(agent)
+    legal_spec = None
+    expected_capability_sha256 = None
+    dispatch_dynamic_tool = None
+    proof_writer = None
+    if containment_configured:
+        if not _is_legal_assistant_codex_child(agent):
+            return {
+                "final_response": "Codex Legal Assistant containment blocked: toolset isolation is not proven.",
+                "messages": messages,
+                "api_calls": 0,
+                "completed": False,
+                "partial": True,
+                "interrupted": False,
+                "error": "Legal Assistant Codex toolset isolation is not proven",
+            }
+        try:
+            # Validate the frozen boundary before every turn, not merely the
+            # first thread/start. A later config/schema/prompt change must not
+            # reuse a cached child and bypass the fail-closed check.
+            legal_spec = _legal_assistant_codex_child_spec(agent)
+            expected_capability_sha256 = restricted_capability_digest(
+                legal_spec[1], environments=[], restricted_config=_RESTRICTED_CONFIG
+            )
+        except ValueError as exc:
+            return {
+                "final_response": f"Codex Legal Assistant containment blocked: {exc}.",
+                "messages": messages,
+                "api_calls": 0,
+                "completed": False,
+                "partial": True,
+                "interrupted": False,
+                "error": str(exc),
+            }
+
+        parent_turn_id = getattr(agent, "_current_turn_id", None)
+        if not isinstance(parent_turn_id, str) or _PROOF_ID.fullmatch(parent_turn_id) is None:
+            return {
+                "final_response": "Codex Legal Assistant containment blocked: canonical Hermes turn identity is unavailable.",
+                "messages": messages, "api_calls": 0, "completed": False,
+                "partial": True, "interrupted": False,
+                "error": "canonical Hermes turn identity is unavailable",
+            }
+
+        _prompt, _tools, dynamic_targets, dynamic_fields, _origins = legal_spec
+        proof_writer = getattr(
+            getattr(agent, "_session_db", None), "write_restricted_execution_proof", None,
+        )
+        if not callable(proof_writer):
+            return {
+                "final_response": "Codex Legal Assistant containment blocked: restricted execution proof is unavailable.",
+                "messages": messages, "api_calls": 0, "completed": False,
+                "partial": True, "interrupted": False,
+                "error": "restricted execution proof is unavailable",
+            }
+
+        def dispatch_dynamic_tool(tool_name: str, arguments: dict[str, Any], call_id: str) -> Any:
+            import model_tools
+
+            registered_name = dynamic_targets.get(tool_name)
+            if registered_name is None or set(arguments) - dynamic_fields[tool_name]:
+                raise ValueError("unapproved Codex dynamic tool arguments")
+            return model_tools.handle_function_call(
+                registered_name, arguments, effective_task_id, tool_call_id=call_id,
+                session_id=getattr(agent, "session_id", "") or "",
+                enabled_tools=sorted(dynamic_targets.values()),
+                enabled_toolsets=list(getattr(agent, "enabled_toolsets")),
+                disabled_toolsets=getattr(agent, "disabled_toolsets", None),
+            )
     # Lazy session: one CodexAppServerSession per AIAgent instance.
     # Spawned on first turn, reused across turns, closed at AIAgent
     # shutdown (see _cleanup hook).
@@ -717,59 +1009,97 @@ def run_codex_app_server_turn(
         from agent.runtime_cwd import resolve_agent_cwd
 
         cwd = getattr(agent, "session_cwd", None) or str(resolve_agent_cwd())
-        # Approval callback: defer to Hermes' standard prompt flow if a
-        # CLI thread has installed one. Gateway / cron contexts get the
-        # codex-side fail-closed default.
-        try:
-            from tools.terminal_tool import _get_approval_callback
-            approval_callback = _get_approval_callback()
-        except Exception:
-            approval_callback = None
+        if legal_spec is not None:
+            prompt, dynamic_tools, dynamic_targets, dynamic_fields, origin_targets = legal_spec
 
-        # Gateway / cron contexts have no UI to surface codex's approval
-        # requests through, so codex app-server exec / apply_patch requests
-        # fail closed (silently decline) by default. When the user has
-        # explicitly opted out of Hermes approvals — via `approvals.mode: off`
-        # in config, the /yolo session toggle, or --yolo / HERMES_YOLO_MODE —
-        # honor that and let codex's own sandbox permission profile
-        # (~/.codex/config.toml) be the policy gate instead of double-gating
-        # with a missing Hermes UI. Defaults (manual/smart/unset) preserve the
-        # current fail-closed behavior — this is a no-op for those users.
-        auto_approve_requests = False
-        try:
-            from tools.approval import is_approval_bypass_active
-
-            auto_approve_requests = is_approval_bypass_active()
-        except Exception:
-            logger.debug(
-                "codex app-server: approval-bypass lookup failed; "
-                "keeping fail-closed default",
-                exc_info=True,
+            # The Legal Assistant child is deliberately non-interactive: every
+            # native command, file, permission, connector, and MCP elicitation path
+            # is denied; only profile-selected parent-registry dynamic calls remain.
+            agent._codex_session = CodexAppServerSession(
+                cwd=cwd,
+                developer_instructions=prompt,
+                dynamic_tools=dynamic_tools,
+                dynamic_tool_handler=dispatch_dynamic_tool,
+                restrict_native_tools=True,
+                restricted_proof_writer=proof_writer,
+                request_routing=_ServerRequestRouting(),
+                on_event=make_codex_app_server_event_bridge(agent),
             )
-
-        # Bridge codex JSON-RPC notifications (item/started, item/completed,
-        # item/agentMessage/delta, ...) into Hermes' gateway UI callbacks
-        # (tool_progress_callback, _fire_stream_delta,
-        # _emit_interim_assistant_message). Without this, Discord/Telegram
-        # users see no live tool-progress or interim commentary while
-        # codex_app_server is running — only the final answer (#33200).
-        # Supersedes the narrower item/started-only bridge from #38835.
-        agent._codex_session = CodexAppServerSession(
-            cwd=cwd,
-            approval_callback=approval_callback,
-            request_routing=_ServerRequestRouting(
-                auto_approve_exec=auto_approve_requests,
-                auto_approve_apply_patch=auto_approve_requests,
-            ),
-            on_event=make_codex_app_server_event_bridge(agent),
-        )
+        else:
+            # Preserve every non-Legal-Assistant Codex caller unchanged.
+            try:
+                from tools.terminal_tool import _get_approval_callback
+                approval_callback = _get_approval_callback()
+            except Exception:
+                approval_callback = None
+            auto_approve_requests = False
+            try:
+                from tools.approval import is_approval_bypass_active
+                auto_approve_requests = is_approval_bypass_active()
+            except Exception:
+                logger.debug(
+                    "codex app-server: approval-bypass lookup failed; keeping fail-closed default",
+                    exc_info=True,
+                )
+            agent._codex_session = CodexAppServerSession(
+                cwd=cwd,
+                approval_callback=approval_callback,
+                request_routing=_ServerRequestRouting(
+                    auto_approve_exec=auto_approve_requests,
+                    auto_approve_apply_patch=auto_approve_requests,
+                ),
+                on_event=make_codex_app_server_event_bridge(agent),
+            )
+    elif legal_spec is not None:
+        agent._codex_session._dynamic_tool_handler = dispatch_dynamic_tool
+        agent._codex_session._restricted_proof_writer = proof_writer
 
     # NOTE: the user message is ALREADY appended to messages by the
     # standard run_conversation() flow (line ~11823) before the early
     # return reaches us. Do NOT append again — that would duplicate.
 
     try:
-        turn = agent._codex_session.run_turn(user_input=user_message)
+        required_obligation_tool = (
+            _required_obligation_tool(user_message) if legal_spec is not None else None
+        )
+        trusted_obligation_messages: list[dict[str, Any]] = []
+        initial_dispatches: list[dict[str, Any]] = []
+        turn_input = user_message
+        if required_obligation_tool is not None and dispatch_dynamic_tool is not None:
+            arguments = _obligation_tool_arguments(user_message, required_obligation_tool)
+            call_id = f"wolff_obligation_{uuid.uuid4().hex}"
+            output_received = False
+            try:
+                output = dispatch_dynamic_tool(required_obligation_tool, arguments, call_id)
+                output_received = True
+                if not _canonical_tool_result_succeeded(output):
+                    raise RuntimeError("canonical obligation tool returned an unsuccessful result")
+                trusted_obligation_messages = _project_trusted_obligation_call(
+                    required_obligation_tool, arguments, call_id, output=output
+                )
+                turn_input = (
+                    f"{user_message}\n\n"
+                    "Trusted Wolff Law Ops canonical tool result follows. Answer the "
+                    "request using only this current-state result:\n"
+                    f"{output}"
+                )
+            except Exception as exc:
+                trusted_obligation_messages = _project_trusted_obligation_call(
+                    required_obligation_tool, arguments, call_id, error=exc
+                )
+            initial_dispatches.append(restricted_dispatch_record(
+                required_obligation_tool,
+                call_id,
+                completed=True,
+                result_received=output_received,
+                success=bool(output_received and _canonical_tool_result_succeeded(output)),
+            ))
+        turn = agent._codex_session.run_turn(
+            user_input=turn_input,
+            parent_turn_id=parent_turn_id if legal_spec is not None else None,
+            expected_capability_sha256=expected_capability_sha256,
+            initial_dispatches=initial_dispatches,
+        )
     except Exception as exc:
         logger.exception("codex app-server turn failed")
         # Crash → unconditionally drop the session so the next turn
@@ -834,6 +1164,59 @@ def run_codex_app_server_turn(
         except Exception:
             pass
         agent._codex_session = None
+
+    if (
+        legal_spec is not None
+        and not trusted_obligation_messages
+        and _dynamic_tool_unavailable_refusal(turn, legal_spec[1])
+    ):
+        logger.warning(
+            "codex app-server ignored an allowed dynamic tool; retrying this turn "
+            "through the default contained runtime"
+        )
+        try:
+            proof_invalidated = agent._codex_session.invalidate_restricted_proof()
+        except Exception:
+            proof_invalidated = False
+            logger.exception("failed to invalidate restricted proof before runtime fallback")
+        if not proof_invalidated:
+            return {
+                "final_response": "Codex Legal Assistant containment blocked: fallback proof invalidation failed.",
+                "messages": messages, "api_calls": 1, "completed": False,
+                "partial": True, "interrupted": False,
+                "error": "fallback proof invalidation failed",
+            }
+        try:
+            agent._codex_session.close()
+        except Exception:
+            pass
+        agent._codex_session = None
+        return {
+            "final_response": "",
+            "messages": messages,
+            "api_calls": 1,
+            "completed": False,
+            "partial": True,
+            "interrupted": False,
+            "error": None,
+            "_fallback_to_default_runtime": True,
+        }
+
+    if trusted_obligation_messages:
+        turn.projected_messages = trusted_obligation_messages + turn.projected_messages
+    if (
+        required_obligation_tool is not None
+        and not _has_successful_obligation_result(
+            turn.projected_messages, required_obligation_tool, legal_spec[2]
+        )
+    ):
+        # ponytail: narrow textual intent gate; add structured intent metadata only
+        # if more canonical Legal Assistant read lanes need the same enforcement.
+        turn.final_text = (
+            "I cannot verify the current email-obligation state because the "
+            "canonical Wolff Law Ops obligation query was unavailable."
+        )
+        turn.projected_messages = [{"role": "assistant", "content": turn.final_text}]
 
     # Splice projected messages into the conversation. The projector emits
     # standard {role, content, tool_calls, tool_call_id} entries, which

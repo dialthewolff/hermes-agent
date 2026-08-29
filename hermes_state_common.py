@@ -529,6 +529,37 @@ CREATE TABLE IF NOT EXISTS async_delegations (
     delivery_claimed_at REAL
 );
 
+CREATE TABLE IF NOT EXISTS restricted_execution_proofs (
+    parent_turn_id TEXT PRIMARY KEY,
+    proof_type TEXT NOT NULL CHECK (proof_type = 'restricted_codex_execution'),
+    execution_version INTEGER NOT NULL CHECK (execution_version = 1),
+    invocation_id TEXT NOT NULL,
+    gateway_pid INTEGER NOT NULL,
+    gateway_main_pid INTEGER NOT NULL,
+    runtime TEXT NOT NULL CHECK (runtime = 'restricted_codex'),
+    child_pid INTEGER NOT NULL,
+    child_thread_id TEXT NOT NULL,
+    child_turn_id TEXT NOT NULL,
+    sandbox_mode TEXT NOT NULL CHECK (sandbox_mode = 'read-only'),
+    approval_policy TEXT NOT NULL CHECK (approval_policy = 'never'),
+    network_access INTEGER NOT NULL CHECK (network_access = 0),
+    private_home INTEGER NOT NULL CHECK (private_home = 1),
+    home_mode INTEGER NOT NULL CHECK (home_mode = 448),
+    config_mode INTEGER NOT NULL CHECK (config_mode = 384),
+    auth_mode INTEGER NOT NULL CHECK (auth_mode = 384),
+    realized_capability_sha256 TEXT NOT NULL,
+    expected_capability_sha256 TEXT NOT NULL,
+    dispatches_json TEXT NOT NULL DEFAULT '[]',
+    dispatch_attempted INTEGER NOT NULL DEFAULT 0 CHECK (dispatch_attempted IN (0, 1)),
+    dispatch_completed INTEGER NOT NULL DEFAULT 0 CHECK (dispatch_completed IN (0, 1)),
+    result_received INTEGER NOT NULL DEFAULT 0 CHECK (result_received IN (0, 1)),
+    dispatch_success INTEGER NOT NULL DEFAULT 0 CHECK (dispatch_success IN (0, 1)),
+    turn_completed INTEGER NOT NULL DEFAULT 0 CHECK (turn_completed IN (0, 1)),
+    turn_success INTEGER NOT NULL DEFAULT 0 CHECK (turn_success IN (0, 1)),
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL CHECK (updated_at >= created_at)
+);
+
 CREATE INDEX IF NOT EXISTS idx_sessions_source ON sessions(source);
 CREATE INDEX IF NOT EXISTS idx_sessions_source_id ON sessions(source, id);
 CREATE INDEX IF NOT EXISTS idx_sessions_parent ON sessions(parent_session_id);

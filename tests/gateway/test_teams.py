@@ -528,6 +528,65 @@ class TestTeamsMessageHandling:
         event = adapter.handle_message.call_args[0][0]
         assert event.source.chat_type == "group"
 
+    @pytest.mark.anyio
+    async def test_missing_aad_identity_is_rejected_without_from_id_fallback(self):
+        adapter = TeamsAdapter(_make_config(
+            client_id="bot-id", client_secret="secret", tenant_id="tenant",
+        ))
+        adapter._app = MagicMock()
+        adapter._app.id = "bot-id"
+        adapter.handle_message = AsyncMock()
+        activity = self._make_activity(from_aad_id=None, from_id="transport-only-id")
+
+        await adapter._on_message(self._make_ctx(activity))
+
+        adapter.handle_message.assert_not_awaited()
+        assert activity.conversation.id not in adapter._conv_refs
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("identity_field", ["tenant_id", "id"])
+    async def test_missing_tenant_or_conversation_is_rejected(self, identity_field):
+        adapter = TeamsAdapter(_make_config(
+            client_id="bot-id", client_secret="secret", tenant_id="tenant",
+        ))
+        adapter._app = MagicMock()
+        adapter._app.id = "bot-id"
+        adapter.handle_message = AsyncMock()
+        activity = self._make_activity()
+        setattr(activity.conversation, identity_field, None)
+
+        await adapter._on_message(self._make_ctx(activity))
+
+        adapter.handle_message.assert_not_awaited()
+
+
+class TestTeamsCardActionIdentity:
+    @pytest.mark.anyio
+    async def test_card_action_rejects_missing_aad_without_transport_id_fallback(self, monkeypatch):
+        adapter = TeamsAdapter(_make_config(
+            client_id="bot-id", client_secret="secret", tenant_id="tenant",
+        ))
+        resolve = MagicMock()
+        monkeypatch.setattr("tools.approval.resolve_gateway_approval", resolve)
+        activity = MagicMock()
+        activity.value.action = SimpleNamespace(
+            data={"hermes_action": "approve_once", "session_key": "agent:main:teams:any"}
+        )
+        activity.from_.aad_object_id = None
+        activity.from_.id = "transport-only-id"
+        activity.from_.name = "Test User"
+        activity.conversation.id = "19:conversation@thread.v2"
+        activity.conversation.tenant_id = "tenant-789"
+        activity.conversation.conversation_type = "personal"
+        activity.conversation.name = "Test Chat"
+        ctx = MagicMock()
+        ctx.activity = activity
+
+        response = await adapter._on_card_action(ctx)
+
+        assert response.status == 200
+        resolve.assert_not_called()
+
 
 class TestTeamsAttachmentClassification:
     """Document attachments must set MessageType.DOCUMENT so run.py's
@@ -629,6 +688,58 @@ class TestTeamsAttachmentClassification:
         event = adapter.handle_message.call_args[0][0]
         assert event.message_type == MessageType.DOCUMENT
         assert len(event.media_urls) == 2
+
+
+class TestTeamsHomeConversationReference:
+    @pytest.mark.anyio
+    async def test_persists_only_the_configured_home_chat(self, tmp_path, monkeypatch):
+        from gateway.platforms.base import MessageType
+
+        reference_path = tmp_path / "teams-conversation-references.json"
+        monkeypatch.setenv("TEAMS_CONVERSATION_REFERENCE_STORE_PATH", str(reference_path))
+        adapter = TeamsAdapter(
+            PlatformConfig(
+                enabled=True,
+                extra={
+                    "client_id": "bot-id",
+                    "client_secret": "secret",
+                    "tenant_id": "tenant",
+                },
+                home_channel=HomeChannel(
+                    platform=Platform.TEAMS,
+                    chat_id="19:home@thread.v2",
+                    name="Home",
+                ),
+            )
+        )
+        adapter._app = MagicMock()
+        adapter._app.id = "bot-id"
+        adapter.handle_message = AsyncMock()
+        activity = MagicMock()
+        activity.id = "activity-home-1"
+        activity.text = "hello"
+        activity.service_url = "https://smba.trafficmanager.net/amer/"
+        activity.channel_id = "msteams"
+        activity.from_.id = "29:user-id"
+        activity.from_.aad_object_id = "aad-user-id"
+        activity.from_.name = "Test User"
+        activity.recipient.id = "bot-id"
+        activity.conversation.id = "19:home@thread.v2"
+        activity.conversation.conversation_type = "personal"
+        activity.conversation.name = "Home"
+        activity.conversation.tenant_id = "tenant"
+        activity.attachments = []
+        ctx = MagicMock()
+        ctx.activity = activity
+
+        await adapter._on_message(ctx)
+
+        persisted = json.loads(reference_path.read_text(encoding="utf-8"))
+        record = persisted["references"]["29:user-id"]
+        assert record["conversation_id"] == "19:home@thread.v2"
+        assert record["service_url"] == "https://smba.trafficmanager.net/amer/"
+        assert record["bot_id"] == "bot-id"
+        assert adapter.handle_message.call_args[0][0].message_type == MessageType.TEXT
 
 
 # ── _standalone_send (out-of-process cron delivery) ──────────────────────
@@ -780,5 +891,3 @@ class TestTeamsMediaAttachments:
         result = await adapter.send_document("19:abc@thread.v2", str(doc))
         assert result.success
         adapter._app.send.assert_awaited_once()
-
-

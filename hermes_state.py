@@ -5067,6 +5067,103 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         time.sleep(min(jitter, max(deadline - now, 0.001)))
         return True
 
+    def write_restricted_execution_proof(self, proof: Dict[str, Any]) -> None:
+        """Upsert one fixed-shape, content-free restricted-turn proof row."""
+        columns = (
+            "parent_turn_id", "proof_type", "execution_version",
+            "invocation_id", "gateway_pid", "gateway_main_pid",
+            "runtime", "child_pid", "child_thread_id", "child_turn_id",
+            "sandbox_mode", "approval_policy", "network_access",
+            "private_home", "home_mode", "config_mode", "auth_mode",
+            "realized_capability_sha256", "expected_capability_sha256",
+            "dispatches_json", "dispatch_attempted", "dispatch_completed",
+            "result_received", "dispatch_success", "turn_completed", "turn_success",
+            "created_at", "updated_at",
+        )
+        identifier = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$")
+        if not isinstance(proof, dict) or set(proof) != set(columns):
+            raise ValueError("restricted execution proof shape is invalid")
+        if any(
+            not isinstance(proof[key], str) or identifier.fullmatch(proof[key]) is None
+            for key in ("parent_turn_id", "invocation_id", "child_thread_id", "child_turn_id")
+        ):
+            raise ValueError("restricted execution proof identity is invalid")
+        if any(
+            not isinstance(proof[key], int) or isinstance(proof[key], bool) or proof[key] <= 0
+            for key in ("gateway_pid", "gateway_main_pid", "child_pid")
+        ):
+            raise ValueError("restricted execution proof process identity is invalid")
+        if (
+            proof["runtime"] != "restricted_codex"
+            or proof["proof_type"] != "restricted_codex_execution"
+            or proof["execution_version"] != 1
+            or proof["sandbox_mode"] != "read-only"
+            or proof["approval_policy"] != "never"
+            or proof["network_access"] != 0
+            or proof["private_home"] != 1
+            or proof["home_mode"] != 0o700
+            or proof["config_mode"] != 0o600
+            or proof["auth_mode"] != 0o600
+            or any(
+                not isinstance(proof[key], str) or re.fullmatch(r"[0-9a-f]{64}", proof[key]) is None
+                for key in ("realized_capability_sha256", "expected_capability_sha256")
+            )
+            or any(
+                proof[key] not in (0, 1) or isinstance(proof[key], bool)
+                for key in (
+                    "dispatch_attempted", "dispatch_completed", "result_received",
+                    "dispatch_success", "turn_completed", "turn_success",
+                )
+            )
+        ):
+            raise ValueError("restricted execution proof mode or status is invalid")
+        if (
+            any(
+                not isinstance(proof[key], (int, float)) or isinstance(proof[key], bool)
+                for key in ("created_at", "updated_at")
+            )
+            or proof["created_at"] <= 0
+            or proof["updated_at"] < proof["created_at"]
+        ):
+            raise ValueError("restricted execution proof timestamps are invalid")
+        try:
+            dispatches = json.loads(proof["dispatches_json"])
+        except (TypeError, ValueError) as exc:
+            raise ValueError("restricted execution dispatch proof is invalid") from exc
+        if (
+            len(proof["dispatches_json"].encode("utf-8")) > 16_384
+            or not isinstance(dispatches, list)
+            or len(dispatches) > 16
+            or any(
+                not isinstance(item, dict)
+                or set(item) != {"tool", "call_id_sha256", "attempted", "completed", "result_received", "success"}
+                or not isinstance(item["tool"], str)
+                or identifier.fullmatch(item["tool"]) is None
+                or re.fullmatch(r"[0-9a-f]{64}", item["call_id_sha256"]) is None
+                or any(not isinstance(item[key], bool) for key in ("attempted", "completed", "result_received", "success"))
+                or item["attempted"] is not True
+                or item["result_received"] and not item["completed"]
+                or item["success"] and not item["result_received"]
+                for item in dispatches
+            )
+        ):
+            raise ValueError("restricted execution dispatch proof is invalid")
+        assignments = ", ".join(
+            f"{column}=excluded.{column}"
+            for column in columns[1:]
+            if column != "created_at"
+        )
+        placeholders = ", ".join("?" for _ in columns)
+
+        def _write(conn):
+            conn.execute(
+                f"INSERT INTO restricted_execution_proofs ({', '.join(columns)}) "
+                f"VALUES ({placeholders}) ON CONFLICT(parent_turn_id) DO UPDATE SET {assignments}",
+                tuple(proof[column] for column in columns),
+            )
+
+        self._execute_write(_write)
+
     @staticmethod
     def _is_fts_write_corruption_error(exc: sqlite3.DatabaseError) -> bool:
         """True for the error class a corrupt FTS index raises on writes.

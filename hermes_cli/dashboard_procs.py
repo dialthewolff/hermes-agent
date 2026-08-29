@@ -546,10 +546,16 @@ def _kill_stale_dashboard_processes(
                 if svc_name in seen_services:
                     continue
                 seen_services.add(svc_name)
+                # _try_restart_systemd_service now verifies the unit reaches
+                # active/running with a real PID (not just exit 0), and makes
+                # at most one bounded recovery attempt.  A false "restart
+                # accepted but unit never ran" returns False here.
                 if _m()._try_restart_systemd_service(svc_name, pid_cgroup.get(pid)):
                     restarted_services.append(svc_name)
                 else:
-                    failed_restarts.append((svc_name, "systemctl restart returned non-zero"))
+                    detail = _m()._systemd_failure_detail(svc_name)
+                    msg = detail or "systemctl restart returned non-zero"
+                    failed_restarts.append((svc_name, msg))
                     unrecovered.append(pid)
             elif pid in pid_cmdline:
                 respawn_candidates.append(
@@ -561,7 +567,7 @@ def _kill_stale_dashboard_processes(
         for svc in restarted_services:
             print(f"    ✓ restarted systemd service {svc}")
         for svc, err in failed_restarts:
-            print(f"    ⚠ {svc}: {err}")
+            print(f"    ✗ failed to restart systemd service {svc}: {err}")
 
         respawn_cmds = _filter_dashboard_respawn_candidates(respawn_candidates)
         if respawn_cmds:

@@ -11,11 +11,13 @@ is perfectly capable of reading. These tests pin the contract:
 """
 
 import importlib
+from pathlib import Path
 
 import pytest
 
 gateway_run = importlib.import_module("gateway.run")
 _build_document_context_note = gateway_run._build_document_context_note
+_stage_legal_attachment = gateway_run._stage_legal_attachment
 
 
 class TestTextDocumentNote:
@@ -48,3 +50,33 @@ class TestBinaryDocumentNote:
         assert "ask the user" not in note.lower()
         assert "paste" in note.lower()
 
+
+class TestLegalAttachmentStaging:
+    def test_pdf_is_copied_to_the_approved_root(self, tmp_path, monkeypatch):
+        source = tmp_path / "court-order.pdf"
+        source.write_bytes(b"%PDF-1.4 test")
+        root = tmp_path / "approved"
+        monkeypatch.setenv("HERMES_ATTACHMENT_ROOT", str(root))
+
+        staged = _stage_legal_attachment(str(source))
+
+        assert staged is not None
+        staged_path = root / Path(staged).name
+        assert staged_path.read_bytes() == source.read_bytes()
+        assert staged_path.suffix == ".pdf"
+        assert staged_path.stat().st_mode & 0o077 == 0
+
+    def test_only_pdf_and_docx_are_staged(self, tmp_path, monkeypatch):
+        source = tmp_path / "notes.txt"
+        source.write_text("not a legal attachment", encoding="utf-8")
+        monkeypatch.setenv("HERMES_ATTACHMENT_ROOT", str(tmp_path / "approved"))
+
+        assert _stage_legal_attachment(str(source)) is None
+
+    def test_staging_fails_closed_without_an_attachment_root(self, tmp_path, monkeypatch):
+        source = tmp_path / "court-order.pdf"
+        source.write_bytes(b"%PDF-1.4 test")
+        monkeypatch.delenv("HERMES_ATTACHMENT_ROOT", raising=False)
+        monkeypatch.delenv("HERMES_HOME", raising=False)
+
+        assert _stage_legal_attachment(str(source)) is None

@@ -35,12 +35,14 @@ import os
 import queue
 import re
 import shlex
+import shutil
 import site
 import sys
 import signal
 import threading
 import time
 import traceback
+import uuid
 from collections import OrderedDict
 from contextvars import Context, copy_context
 from pathlib import Path
@@ -3183,6 +3185,43 @@ def _build_document_context_note(display_name: str, agent_path: str, mtype: str)
         f"terminal tool or the ocr-and-documents skill — before answering, instead "
         f"of asking the user to paste the contents.]"
     )
+
+
+_LEGAL_ATTACHMENT_SUFFIXES = frozenset({".pdf", ".docx"})
+_LEGAL_ATTACHMENT_MAX_BYTES = 20 * 1024 * 1024
+
+
+def _stage_legal_attachment(path: str) -> str | None:
+    """Copy a Teams PDF/DOCX into the Legal Assistant's approved root.
+
+    The Simple Order tool accepts only an existing ``@file:`` path beneath
+    ``HERMES_ATTACHMENT_ROOT``. Ordinary gateway cache paths therefore must
+    never be passed to that tool directly.
+    """
+    source = Path(path)
+    suffix = source.suffix.lower()
+    if suffix not in _LEGAL_ATTACHMENT_SUFFIXES:
+        return None
+    try:
+        if not source.is_file() or source.is_symlink():
+            return None
+        if source.stat().st_size > _LEGAL_ATTACHMENT_MAX_BYTES:
+            return None
+        root_value = os.environ.get("HERMES_ATTACHMENT_ROOT")
+        if not root_value and os.environ.get("HERMES_HOME"):
+            root_value = os.path.join(os.environ["HERMES_HOME"], "attachments")
+        if not root_value:
+            return None
+        root = Path(root_value)
+        root.mkdir(parents=True, exist_ok=True)
+        destination = root / f"teams-{uuid.uuid4().hex}{suffix}"
+        temporary = destination.with_suffix(f"{suffix}.tmp")
+        shutil.copyfile(source, temporary)
+        temporary.chmod(0o600)
+        os.replace(temporary, destination)
+    except OSError:
+        return None
+    return str(destination)
 
 
 def _format_duration(seconds: float) -> str:
@@ -18888,6 +18927,19 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 parts = basename.split("_", 2)
                 display_name = parts[2] if len(parts) >= 3 else basename
                 display_name = re.sub(r'[^\w.\- ]', '_', display_name)
+
+                legal_attachment = _stage_legal_attachment(path)
+                if legal_attachment:
+                    agent_path = f"@file:{legal_attachment}"
+                    context_note = (
+                        f"[The user sent a Legal Assistant document: '{display_name}'. "
+                        f"Its approved attachment reference is {agent_path}. "
+                        "For an explicit Simple Order request in this chat, call "
+                        "prepare_simple_order_from_attachment with that exact reference. "
+                        "Do not alter the reference or docket anything automatically.]"
+                    )
+                    message_text = f"{context_note}\n\n{message_text}"
+                    continue
 
                 # Translate host cache path to in-container path if running under Docker backend.
                 # This ensures the agent receives a path it can open inside its sandbox, as the
