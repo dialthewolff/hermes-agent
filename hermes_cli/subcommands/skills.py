@@ -339,6 +339,79 @@ def build_skills_parser(subparsers, *, cmd_skills: Callable) -> None:
     tap_rm = tap_subparsers.add_parser("remove", help="Remove a tap")
     tap_rm.add_argument("name", help="Tap name to remove")
 
+    # Content-addressed SecondBrain skill release pilot.
+    skills_materialize = skills_subparsers.add_parser(
+        "materialize", help="Build and assess versioned skill artifacts"
+    )
+    materialize_subparsers = skills_materialize.add_subparsers(
+        dest="materialize_action", required=True
+    )
+    materialize_build = materialize_subparsers.add_parser(
+        "build", help="Materialize a manifest and generate its lock"
+    )
+    materialize_build.add_argument("--manifest", required=True, help="Manifest YAML path")
+    materialize_build.add_argument("--output", required=True, help="Artifact directory")
+    materialize_build.add_argument(
+        "--dependency", action="append", default=[], help="Available dependency NAME=VERSION (repeatable)"
+    )
+    materialize_build.add_argument(
+        "--verified-at", help="Canonical verification timestamp (ISO-8601; defaults to now)"
+    )
+    materialize_build.add_argument(
+        "--governance-mcp-url", help="Read governance policy observation from a read-only MCP endpoint"
+    )
+    materialize_build.add_argument(
+        "--governance-digest", help="Observed governance-bundle SHA-256 (if not fetched from MCP)"
+    )
+    materialize_build.add_argument("--governance-version", help="Observed governance-bundle version")
+    materialize_build.add_argument("--governance-source", help="Governance observation source label")
+    materialize_build.add_argument("--governance-observed-at", help="Governance observation timestamp")
+    materialize_build.add_argument(
+        "--state", help="Persistent materialization state JSON path"
+    )
+    materialize_build.add_argument("--profile", default="unknown", help="Hermes profile identity")
+    materialize_build.add_argument("--adapter", default="hermes", help="Runtime adapter identity")
+    materialize_build.add_argument(
+        "--platform", default=None, help="Platform label (defaults to the current host)"
+    )
+    materialize_build.add_argument("--force", action="store_true", help="Replace an existing artifact")
+
+    materialize_status = materialize_subparsers.add_parser(
+        "status", help="Assess CURRENT, OFFLINE-VALID, UNVERIFIABLE, or REVOKED"
+    )
+    materialize_status.add_argument("--artifact", required=True, help="Materialized artifact directory")
+    materialize_status.add_argument("--registry", help="Reachable generated registry YAML")
+    materialize_status.add_argument(
+        "--registry-mcp-url", help="Fetch the generated registry through read-only MCP"
+    )
+    materialize_status.add_argument(
+        "--registry-id", default="50 Systems/Skills/_registry.yaml", help="Vault-relative registry identifier for MCP fetch"
+    )
+    materialize_status.add_argument(
+        "--offline", action="store_true", help="Do not consult the registry; apply offline policy"
+    )
+    materialize_status.add_argument("--now", help="Assessment timestamp (ISO-8601; defaults to now)")
+    materialize_status.add_argument(
+        "--dependency", action="append", default=[], help="Available dependency NAME=VERSION (repeatable)"
+    )
+    materialize_status.add_argument("--state", help="Persistent materialization state JSON path")
+    materialize_status.add_argument("--receipt-dir", help="Directory for generic execution receipts")
+    materialize_status.add_argument("--profile", default="unknown", help="Hermes profile identity")
+    materialize_status.add_argument("--adapter", default="hermes", help="Runtime adapter identity")
+    materialize_status.add_argument(
+        "--platform", default=None, help="Platform label (defaults to the current host)"
+    )
+    materialize_status.add_argument(
+        "--attorney-ack", action="store_true", help="Acknowledge bounded offline execution"
+    )
+
+    materialize_registry = materialize_subparsers.add_parser(
+        "registry", help="Generate a deterministic registry from manifests"
+    )
+    materialize_registry.add_argument("--manifests", required=True, help="Directory containing manifests")
+    materialize_registry.add_argument("--output", required=True, help="Generated registry YAML path")
+    materialize_registry.add_argument("--force", action="store_true", help="Replace an existing registry")
+
     # config sub-action: interactive enable/disable
     skills_subparsers.add_parser(
         "config",

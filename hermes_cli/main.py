@@ -12979,6 +12979,10 @@ def cmd_skills(args):
         skills_config_command(args)
     elif getattr(args, "skills_action", None) in ("trust", "untrust"):
         _cmd_skills_trust(args)
+    elif getattr(args, "skills_action", None) == "materialize":
+        from hermes_cli.skill_materializer import materialize_command
+
+        return materialize_command(args)
     else:
         from hermes_cli.skills_hub import skills_command
 
